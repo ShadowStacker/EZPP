@@ -245,3 +245,60 @@ def test_capture_modes_states_and_fusion_in_the_ui(tmp_path):
     assert view.state_lane._bands.opts["x0"] is not None
     view.close()
     win.close()
+
+
+def test_export_dialog_and_compare_window(tmp_path):
+    import csv
+    import json
+
+    from PySide6.QtCore import QSettings
+
+    from ezpp.ui import theme
+    from ezpp.ui.export_dialog import ExportDialog
+    from ezpp.ui.main_window import SIM_ENTRY, MainWindow
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    theme.apply(app)
+    win = MainWindow(QSettings(str(tmp_path / "ezpp.ini"), QSettings.IniFormat))
+    win.show()
+    assert win.connect_device(SIM_ENTRY)
+    win.tabs.uart.capture.setChecked(True)
+    folder = str(tmp_path / "recs")
+    paths = []
+    for load in (0, 1):
+        win.session.command(f"SIM:LOAD {load}")
+        paths.append(win.start_recording(folder, f"load {load}"))   # starts the stream
+        wait(5100)
+        win.toggle_stream()            # stop: the next recording starts the cycle afresh
+    view = win.open_recording(paths[0])
+    wait(100)
+    # Selection and the export dialog
+    view.set_selection(0.5, 2.5)
+    assert view.c_span.value.text() == "2.00 s"
+    dlg = ExportDialog(view)
+    assert dlg.scope_key() == "sel" and "2 s" in dlg.scope.button(2).text()
+    files = dlg.run(str(tmp_path / "sel.csv"))
+    assert len(files) == 2
+    rows = [r for r in csv.reader(open(files[0])) if r and not r[0].startswith("#")]
+    assert len(rows) == 2001                              # header + 2000 rows of 1 ms
+    dlg = ExportDialog(view)
+    dlg.fmt.button(2).setChecked(True)                    # summary JSON
+    (p,) = dlg.run(str(tmp_path / "sel.json"))
+    assert json.load(open(p))["duration_s"] == pytest.approx(2.0)
+    dlg = ExportDialog(view)
+    dlg.fmt.button(3).setChecked(True)                    # plot image
+    (p,) = dlg.run(str(tmp_path / "sel.png"))
+    from PySide6.QtGui import QImage
+    assert QImage(p).width() >= 800
+    view.close()
+    # Compare the two recordings aligned on tx-start
+    cmp = win.open_compare(paths)
+    wait(100)
+    assert cmp.table.rowCount() >= 6
+    avg = {cmp.table.item(r, 0).text(): cmp.table.item(r, 3).text() for r in range(cmp.table.rowCount())}
+    assert avg["Average current"].startswith("+")          # B draws 1 mA more
+    assert avg["Cycles averaged"] == ""
+    out = cmp.export(str(tmp_path / "cmp.csv"))
+    assert len(out) == 2 and len(open(out[0]).read().splitlines()) > 3000
+    cmp.close()
+    win.close()

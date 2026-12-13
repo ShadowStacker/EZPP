@@ -49,10 +49,24 @@ STATS = np.dtype([("t_ns", "<i8"), ("mean", "<f8"), ("min", "<f8"), ("max", "<f8
                   ("charge_C", "<f8"), ("energy_J", "<f8"), ("v_mean", "<f8")])
 
 
-def compression() -> dict:
-    """LZ4 through hdf5plugin; gzip level 1 if it is not installed."""
+def load_hdf5plugin():
+    """hdf5plugin registers the LZ4 filter (and others) with HDF5 when it is
+    imported. The Windows build ships only LZ4; hdf5plugin's complaints about
+    the rest are silenced. None if it is not installed."""
+    import logging
+    log = logging.getLogger("hdf5plugin")
+    level = log.level
+    log.setLevel(logging.CRITICAL + 1)
     try:
         import hdf5plugin
-        return dict(hdf5plugin.LZ4())
+        return hdf5plugin
     except ImportError:  # pragma: no cover
-        return {"compression": "gzip", "compression_opts": 1}
+        return None
+    finally:
+        log.setLevel(level)
+
+
+def compression() -> dict:
+    """LZ4 through hdf5plugin; gzip level 1 if it is not installed."""
+    h = load_hdf5plugin()
+    return dict(h.LZ4()) if h is not None else {"compression": "gzip", "compression_opts": 1}

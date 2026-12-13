@@ -1,6 +1,6 @@
 # EZPP specification — protocol v1 and recording format v1
 
-Status: **draft 1** (milestones 1–8 implemented). This document is the contract
+Status: **1.0** (milestones 1–9 implemented). This document is the contract
 between the firmware (`firmware/`) and the PC app (`app/`). Change it first,
 then the code. Any incompatible change bumps the protocol or format version.
 
@@ -577,6 +577,42 @@ before to `then_s` after it, in either order); with a hold-off and re-arm
 (every match, or single). The recording stops at the first stop condition:
 duration, number of captures, charge used, DUT voltage below a level for a
 second, a UART rule, free disk space; `/end` `stop_reason` says which.
+
+### 6.2 Exports (M9, app)
+
+Made from a recording, for a span (whole, visible, a selection, or each
+capture to its own file), by `app/src/ezpp/record/export.py`. The current
+is always the fused trace (§4.1), recomputed from the raw data with the
+recording's calibration.
+
+- **CSV** (and **Parquet**, with `pyarrow`): rows of 1 ms (mean, min, max),
+  every sample, 1 per second (`/stats/1s`) or 1 per power-state stretch.
+  Columns: `time_s` (or `time_iso`, `time_unix`), `current_<unit>`,
+  `current_min_…`, `current_max_…`, `voltage_V`, `power_…`, `range`,
+  `state`, `M0` … `M3` (inputs in use), `charge_…` (running); units SI,
+  milli or micro; comma, semicolon or tab. A CSV starts with `# …` lines
+  (source, device, calibration, DUT, span, row kind); the events go to
+  `<name>_events.csv` (`time_s`, `type`, `detail`).
+- **Summary JSON** (`"format": "ezpp-summary", "version": 1`): span,
+  duration, average / minimum / peak current, charge (Ah), energy (Wh),
+  average voltage and power, per state (time, average, charge, shares,
+  count), captures, UART-rule match counts, battery life for a given
+  capacity.
+- **UART log** (`.txt`): every line with its time and the fused current
+  (mean over ±5 ms).
+- **Trimmed recording** (`.h5`): the span as a recording of its own (raw
+  data, events, log, calibration as they were; summaries recomputed;
+  `settings.trimmed_from`).
+- **Plot image**: PNG (twice the screen size) or SVG.
+
+### 6.3 Comparing recordings (M9, app)
+
+`app/src/ezpp/core/compare.py`: each recording's cycles are lined up on the
+same moment (a UART rule's matches, a marker's rising edges, the capture
+triggers, or the start), the fused current is averaged over the cycles on a
+1 ms grid, and the figures are put side by side: average current, sleep
+current (the "Sleep" state), charge per cycle (over the aligned window),
+cycle period, peak, battery life, and each state's share of the charge.
 
 ## 7. Versioning
 

@@ -9,7 +9,6 @@ A file that is still being written (or was cut off by a crash) opens too.
 
 from __future__ import annotations
 
-import importlib
 import json
 import math
 from dataclasses import dataclass
@@ -17,12 +16,9 @@ from dataclasses import dataclass
 import h5py
 import numpy as np
 
-try:   # registers the LZ4 filter the raw data is compressed with
-    importlib.import_module("hdf5plugin")
-except ImportError:  # pragma: no cover
-    pass
 
 from ezpp.core.acs import AcsConversion
+from ezpp.core import fusion
 from ezpp.core.calibration import Calibration
 from ezpp.core.ina import InaConversion
 from ezpp.core.livebuffer import Window
@@ -30,7 +26,10 @@ from ezpp.protocol import INA_RECORD, Event, InaFlag, UartLine
 
 from . import format as F
 
+F.load_hdf5plugin()   # registers the LZ4 filter the raw data is compressed with
+
 MAX_RAW = 4_000_000   # never read more raw samples than this for one window
+FUSE_RAW_MAX = 1_000_000   # samples in a window up to which the fusion runs on raw data
 
 
 class NotARecording(ValueError):
@@ -298,6 +297,42 @@ class Recording:
             return self._overview(source, lv, t0, t1, bins) if lv else None
         x = a if source == "ina" else v
         return _reduce(t, np.column_stack([x, x, x]), t0, t1, bins)
+
+    @property
+    def rate_hz(self) -> float:
+        s = self._sensor("acs724")
+        return float(s.get("rate_hz", 100_000)) if s else 100_000.0
+
+    def fused_window(self, t0: float, t1: float, bins: int, acs: Window | None = None,
+                     ina: Window | None = None) -> Window | None:
+        """The fused trace (core/fusion.py) over [t0, t1]: from the raw samples
+        when there are at most FUSE_RAW_MAX of them, otherwise each bin's ACS724
+        envelope moved onto the INA3221 mean (interpolated over bins without a
+        reading). `acs` / `ina`: windows already read for the same span."""
+        acs = acs if acs is not None else self.acs_window(t0, t1, bins)
+        if acs is None or not self.ina_present:
+            return acs
+        if (t1 - t0) * self.rate_hz <= FUSE_RAW_MAX:
+            t, a = self.acs_raw(t0, t1)
+            if len(t):
+                return _reduce(t, np.column_stack([*[self.fuse_raw(t, a, t0, t1)] * 3]), t0, t1, bins)
+        ina = ina if ina is not None else self.ina_window(t0, t1, bins)
+        if ina is None:
+            return acs
+        ok = np.isfinite(ina.vmean)
+        if not ok.any():
+            return acs
+        im = np.interp(acs.t, ina.t[ok], ina.vmean[ok])
+        lo, hi, mean = fusion.fuse_bins(acs.vmin, acs.vmax, acs.vmean, im)
+        return Window(acs.t, lo.astype(np.float32), hi.astype(np.float32),
+                      mean.astype(np.float32), acs.t_end)
+
+    def fuse_raw(self, t: np.ndarray, a: np.ndarray, t0: float, t1: float) -> np.ndarray:
+        """Fused current at raw ACS724 sample times t (seconds) in [t0, t1]."""
+        if not self.ina_present:
+            return a
+        ti, ii, _ = self.ina_joined(t0 - 0.01, t1 + 0.01)
+        return fusion.fuse(t, a, ti, ii, self.ina.window_s / 2, self.ina.cycle_s)
 
     def stats(self, t0: float, t1: float) -> WindowStats:
         """Mean, extremes, charge and energy over [t0, t1]."""

@@ -1,0 +1,62 @@
+name: Release
+
+# Push a tag such as v0.9.0 to build the firmware and the Windows app and
+# publish them as a GitHub release.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  firmware:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install platformio
+      - run: pio test -d firmware -e native
+      - run: pio run -d firmware -e teensy40
+      - run: cp firmware/.pio/build/teensy40/firmware.hex ezpp-firmware-teensy40-${{ github.ref_name }}.hex
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware
+          path: ezpp-firmware-teensy40-*.hex
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e "app[exe]"
+      - run: python app/packaging/build_exe.py
+      - name: Self-test the .exe
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath app/dist/EZPP/EZPP.exe -ArgumentList "--self-test", "selftest.txt" -Wait -PassThru
+          Get-Content selftest.txt
+          if ($p.ExitCode -ne 0) { exit 1 }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: app/dist/EZPP-*-windows.zip
+
+  release:
+    needs: [firmware, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ github.ref_name }}" out/* --repo "${{ github.repository }}" \
+            --title "EZPP ${{ github.ref_name }}" --generate-notes
