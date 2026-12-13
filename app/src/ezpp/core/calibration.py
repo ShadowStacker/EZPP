@@ -159,18 +159,38 @@ class Stat:
 class Measurement:
     """What a probe saw, all raw (no calibration applied)."""
     seconds: float
-    ranges: set[int]                 # ranges the INA3221 records were taken in
-    ina: dict[int, Stat]             # channel → raw amps (only while its shunt carried the current)
+    range_order: list[int]           # ranges of the INA3221 records, in arrival order
+    ina: dict[tuple[int, int], Stat]  # (range, channel) → raw amps, while its shunt carried the current
     acs: Stat                        # ACS724 output in volts, normalised to a 5 V supply
     vbus: Stat                       # raw DUT voltage (INA3221 bus of vdut_ch)
     supply_V: float                  # ACS724 supply
 
-    def ina_mean(self, ch: int) -> float:
-        s = self.ina.get(ch)
+    @property
+    def ranges(self) -> set[int]:
+        return set(self.range_order)
+
+    def switched_during(self, rng: int) -> bool:
+        """Did the range change after records in `rng` had started? (Records
+        from before a switch the wizard just made can still be on their way:
+        those come first and are not counted.)"""
+        if rng not in self.range_order:
+            return False
+        return len(self.range_order) > self.range_order.index(rng) + 1
+
+    def _stat(self, ch: int, rng: int | None) -> Stat | None:
+        if rng is not None:
+            return self.ina.get((rng, ch))
+        parts = [s for (r, c), s in self.ina.items() if c == ch]
+        if not parts:
+            return None
+        return Stat(sum(p.n for p in parts), sum(p.s for p in parts), sum(p.ss for p in parts))
+
+    def ina_mean(self, ch: int, rng: int | None = None) -> float:
+        s = self._stat(ch, rng)
         return s.mean if s else math.nan
 
-    def ina_std(self, ch: int) -> float:
-        s = self.ina.get(ch)
+    def ina_std(self, ch: int, rng: int | None = None) -> float:
+        s = self._stat(ch, rng)
         return s.std if s else math.nan
 
 
@@ -182,11 +202,11 @@ class Probe:
         self._ina = ina_conv
         self._acs = acs_conv
         self._lock = threading.Lock()
-        self._chan = {c.ch: Stat() for c in ina_conv.channels.values()}
+        self._chan: dict[tuple[int, int], Stat] = {}
         self._acs_stat = Stat()
         self._vbus = Stat()
         self._supply = Stat()
-        self._ranges: set[int] = set()
+        self._order: list[int] = []
         self._t_first: float | None = None
         self._t_last: float | None = None
 
@@ -197,12 +217,17 @@ class Probe:
         rng = recs["range"]
         valid = (recs["flags"] & InaFlag.VALID) != 0
         with self._lock:
-            self._ranges.update(int(r) for r in np.unique(rng))
+            runs = rng[np.r_[True, rng[1:] != rng[:-1]]]
+            for r in runs:
+                if not self._order or self._order[-1] != int(r):
+                    self._order.append(int(r))
             for c in self._ina.channels.values():
-                sel = (ch == c.ch) & valid & np.isin(rng, list(c.ranges))
-                if sel.any():
-                    raw = recs["shunt"][sel].astype(np.float64) * self._ina.shunt_lsb_V / c.shunt_ohm
-                    self._chan.setdefault(c.ch, Stat()).add(raw)
+                for r in c.ranges:
+                    sel = (ch == c.ch) & valid & (rng == r)
+                    if sel.any():
+                        raw = recs["shunt"][sel].astype(np.float64) * self._ina.shunt_lsb_V \
+                            / c.shunt_ohm
+                        self._chan.setdefault((int(r), c.ch), Stat()).add(raw)
             vm = (ch == self._ina.vdut_ch) & ((recs["flags"] & InaFlag.BUS_VALID) != 0)
             if vm.any():
                 self._vbus.add(recs["bus"][vm].astype(np.float64) * self._ina.bus_lsb_V)
@@ -224,7 +249,7 @@ class Probe:
     def result(self) -> Measurement:
         with self._lock:
             secs = (self._t_last - self._t_first) if self._t_first is not None else 0.0
-            return Measurement(secs, set(self._ranges), {k: Stat(v.n, v.s, v.ss)
+            return Measurement(secs, list(self._order), {k: Stat(v.n, v.s, v.ss)
                                for k, v in self._chan.items()},
                                Stat(self._acs_stat.n, self._acs_stat.s, self._acs_stat.ss),
                                Stat(self._vbus.n, self._vbus.s, self._vbus.ss),

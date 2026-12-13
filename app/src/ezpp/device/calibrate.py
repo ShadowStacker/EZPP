@@ -24,6 +24,8 @@ from ezpp.protocol import RANGE_NAMES
 
 from .session import DeviceSession
 
+ZERO_RANGE = 0   # the zero step runs in LOW: every shunt in circuit
+
 
 @dataclass
 class Point:
@@ -106,9 +108,9 @@ class Calibrator:
     def add_point(self, rng: int, ref_A: float, m: Measurement) -> Point:
         ch = RANGE_STEPS[rng]
         if self.session.ina_present:
-            if m.ranges - {rng}:
+            if m.switched_during(rng):
                 raise RuntimeError("the range changed while measuring; measure again")
-            if not math.isfinite(m.ina_mean(ch)):
+            if not math.isfinite(m.ina_mean(ch, rng)):
                 raise RuntimeError(f"CH{ch} had no valid reading: is the load too large "
                                    f"for the {RANGE_NAMES[rng]} range?")
         p = Point(rng, ref_A, m)
@@ -124,8 +126,8 @@ class Calibrator:
     # ---------------------------------------------------------------- result
     def raw_zero(self, ch: int) -> float:
         """Channel ch's raw reading at no current."""
-        if self.zero is not None and math.isfinite(self.zero.ina_mean(ch)):
-            return self.zero.ina_mean(ch)
+        if self.zero is not None and math.isfinite(self.zero.ina_mean(ch, ZERO_RANGE)):
+            return self.zero.ina_mean(ch, ZERO_RANGE)
         return self.old.ina_offset_A[ch - 1] / self.old.ina_gain[ch - 1]
 
     def result(self) -> Calibration:
@@ -142,7 +144,7 @@ class Calibrator:
                 raw0 = self.raw_zero(ch)
                 gain = old.ina_gain[ch - 1]
                 if pts:
-                    gain = fit_gain([p.ref_A for p in pts], [p.m.ina_mean(ch) for p in pts], raw0)
+                    gain = fit_gain([p.ref_A for p in pts], [p.m.ina_mean(ch, rng) for p in pts], raw0)
                 new.ina_gain[ch - 1] = gain
                 if pts or self.zero is not None:
                     new.ina_offset_A[ch - 1] = gain * raw0
@@ -168,7 +170,7 @@ class Calibrator:
         """Relative errors of a point: INA3221 before and after, ACS724 before
         and after (after = with `cal`, default result())."""
         cal = cal or self.result()
-        raw = p.m.ina_mean(p.ch)
+        raw = p.m.ina_mean(p.ch, p.range)
         ina_b = rel_error(self.old.ina_amps(p.ch, raw), p.ref_A)
         ina_a = rel_error(cal.ina_amps(p.ch, raw), p.ref_A)
         acs_b = rel_error(self.old.acs_amps(p.m.acs.mean), p.ref_A)

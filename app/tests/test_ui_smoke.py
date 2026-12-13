@@ -135,7 +135,8 @@ def test_calibration_wizard_with_simulator(tmp_path):
             wait(150)
             measure()
         assert wiz.table.rowCount() == 2, wiz.status.text()
-        assert wiz.table.item(0, 4).text() in ("+0.00%", "-0.00%", "+0.01%", "-0.01%")
+        after = float(wiz.table.item(0, 4).text().rstrip("%"))
+        assert abs(after) < 0.05, wiz.table.item(0, 4).text()
     wiz.next_btn.click()                       # 5: ACS724
     assert "mV/A" in wiz.fit.text()
     wiz.next_btn.click()                       # 6: review

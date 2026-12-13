@@ -146,3 +146,27 @@ def test_range_change_during_a_point_is_refused():
         c.add_point(1, 0.03, m)
     c.end()
     s.close()
+
+
+def test_readings_from_before_a_range_switch_are_ignored():
+    """Measuring right after the wizard switched range: records taken just
+    before the switch are still on their way and must not spoil the point."""
+    from ezpp.core.calibration import Probe
+    from ezpp.core.ina import InaConversion
+    from ezpp.core.acs import AcsConversion
+    from ezpp.protocol import INA_RECORD
+
+    def recs(rng, shunt):
+        r = np.zeros(3, dtype=INA_RECORD)
+        r["ch"], r["range"], r["flags"], r["shunt"] = (1, 2, 3), rng, InaFlag.VALID, shunt
+        return r
+
+    p = Probe(InaConversion(), AcsConversion())
+    p.feed_ina(recs(2, 100))          # HIGH, in flight
+    p.feed_ina(recs(1, 900))          # MID: the point
+    p.feed_ina(recs(1, 910))
+    m = p.result()
+    assert m.range_order == [2, 1] and not m.switched_during(1)
+    assert m.ina_mean(2, 1) == pytest.approx(905 * 40e-6 / 1.0)
+    p.feed_ina(recs(2, 100))          # …and a real switch after the point started
+    assert p.result().switched_during(1)
