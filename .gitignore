@@ -1,0 +1,24 @@
+# PlatformIO
+firmware/.pio/
+firmware/.vscode/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+build/
+dist/
+.pytest_cache/
+
+# Recordings and exports
+*.h5
+*.bin
+*.csv
+*.parquet
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.idea/
