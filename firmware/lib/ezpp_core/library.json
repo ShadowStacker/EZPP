@@ -1,0 +1,6 @@
+{
+  "name": "ezpp_core",
+  "version": "0.1.0",
+  "description": "Hardware-independent EZPP code: protocol framing, CRC, ring buffer, command parsing, simulated waveform.",
+  "build": { "flags": "-std=gnu++17" }
+}
