@@ -136,13 +136,23 @@ ignored when the ranges are joined (§4).
 
 | kind | Name | a | b | value |
 |---|---|---|---|---|
-| 1 | RANGE | new range (0 LOW, 1 MID, 2 HIGH) | old range | 0 |
+| 1 | RANGE | new range (0 LOW, 1 MID, 2 HIGH) | old range | 1 if auto-ranging switched, 0 if a command did |
 | 2 | MARKER | pin index 0–3 | new level | 0 |
 | 3 | LTC_TICK | polarity (1 = discharge) | 0 | running tick count |
 | 4 | TRIGGER | trigger id | 0 | 0 |
 | 5 | DUT_POWER | 0 off / 1 on | 0 | 0 |
-| 6 | FAULT | fault code | 0 | detail |
+| 6 | FAULT | fault code (below) | 0 | detail |
 | 7 | STREAM | 0 stopped / 1 started | 0 | 0 |
+
+EVENT times are when the thing happened, which can be a little before the
+packet is sent (a range switch made inside the sampling interrupt, for example).
+
+**FAULT codes:** 1 = overcurrent: the DUT was switched off; `value` is the
+current in mA that tripped it (from the ACS724, so ±10 mA or so).
+
+**ERROR (0x7F)** reports trouble the device noticed on its own while streaming,
+with the same codes as the command port, e.g. `104 INA3221 I2C error (3 so far)`
+(at most once a second).
 
 **STATUS (0x40)**, sent once per second while streaming:
 
@@ -184,9 +194,12 @@ ignored when the ranges are joined (§4).
 | `ACS:AVG?` | `OK <n>` | M2 | |
 | `SIM ON` / `SIM OFF` | `OK` | M2 | on-device synthetic waveform instead of the ADC; for testing without sensors |
 | `SIM?` | `OK 0` / `OK 1` | M2 | |
-| `RANGE LOW` / `MID` / `HIGH` | `OK` | M3 | allowed while streaming; sends EVENT RANGE. Starts in HIGH |
-| `RANGE AUTO` | | M4 | currently `ERR 105` |
-| `RANGE?` | `OK LOW` / `MID` / `HIGH` | M3 | |
+| `SIM:LOAD <mA>` | `OK` | M4 | SIM mode only: adds a constant load to the waveform (0 … 3000), to try out auto-ranging and the overcurrent cut-off |
+| `SIM:LOAD?` | `OK <mA>` | M4 | |
+| `RANGE LOW` / `MID` / `HIGH` | `OK` | M3 | manual range (turns auto-ranging off); allowed while streaming; sends EVENT RANGE. Starts in HIGH |
+| `RANGE AUTO` | `OK` | M4 | auto-ranging (§3.1); needs the INA3221 (`ERR 103` without it) |
+| `RANGE?` | `OK LOW` / `MID` / `HIGH` | M3 | the range in use, also in auto mode |
+| `RANGE:AUTO?` | `OK 0` / `OK 1` | M4 | |
 | `INA?` | `OK <present 0/1>,<missed>,<i2c_errors>` | M3 | |
 | `INA:READ?` | `OK <sh1>,<sh2>,<sh3>,<bus1>,<bus2>,<bus3>` | M3 | latest values: shunt in mV, bus in V; for checking the wiring |
 | `INA:CT <shunt_us> [<bus_us>]` | `OK` | M3 | 332, 588, 1100, 2116, 4156, 8244 (bus also 140, 204); not while streaming |
@@ -195,7 +208,36 @@ ignored when the ranges are joined (§4).
 | `INA:AVG?` | `OK <n>` | M3 | |
 | `INA:BUS ON` / `OFF` | `OK` | M3 | measure bus voltages too (default ON); not while streaming |
 | `INA:BUS?` | `OK 0` / `OK 1` | M3 | |
-| `DUT:PWR …`, `CAL:…`, `UART:…`, `TRIG:…` | | M4+ | reserved; currently `ERR 105` |
+| `DUT:PWR ON` / `OFF` | `OK` | M4 | DUT power switch; ON also clears a fault. On at power-up. Sends EVENT DUT_POWER |
+| `DUT:PWR CYCLE [<ms>]` | `OK` | M4 | off, then on again after `ms` (10 … 60 000, default 1000) |
+| `DUT:PWR?` | `OK 0` / `OK 1` | M4 | |
+| `DUT:LIMIT <mA>` | `OK` | M4 | overcurrent cut-off, 50 … 3000, default 1000 |
+| `DUT:LIMIT?` | `OK <mA>` | M4 | |
+| `DUT:FAULT?` | `OK 0` / `OK 1,<mA>` | M4 | the last overcurrent trip, until `DUT:PWR ON` |
+| `CAL:…`, `UART:…`, `TRIG:…` | | M5+ | reserved; currently `ERR 105` |
+
+### 3.1 Auto-ranging (M4)
+
+Auto-ranging acts while streaming (the decisions need fresh measurements).
+Two paths decide; thresholds are in the descriptor (`autorange`):
+
+- **Fast, up only.** Every ACS724 sample updates a 16-sample average (160 µs
+  at 100 kSPS). Above `fast_up_mA[0]` (12 mA) the range leaves LOW, above
+  `fast_up_mA[1]` (140 mA) it goes to HIGH, straight from the sampling
+  interrupt. These sit below each range's full scale (16 mA, 163 mA), so a
+  spike is caught before its shunt overloads for long. The ACS724's zero is
+  tracked against the INA3221 whenever the current is steady, and the fast
+  path waits until that has settled (about 32 steady cycles).
+- **Precise, up and down.** Once per INA3221 cycle, on the joined current (§4):
+  up past `up_mA` (6 mA leaving LOW, 90 mA leaving MID) or when the range's own
+  shunt overflowed; down one range when the current stayed below `down_mA`
+  (4 mA to LOW, 60 mA to MID) for `hold_ms` (5 ms) and the last switch is at
+  least that old. Cycles that straddle a switch are ignored.
+
+**Overcurrent cut-off:** when the ACS724's 16-sample average passes
+`DUT:LIMIT`, the DUT power switch opens from the sampling interrupt and the
+device sends EVENT FAULT (overcurrent) and EVENT DUT_POWER 0. Like
+auto-ranging it acts while streaming; the polyfuse protects at other times.
 
 ## 4. Capability descriptor
 
@@ -250,6 +292,13 @@ overflows the 10 Ω channel is still measured, on the 1 Ω channel.
 
 `present` is false when no INA3221 answered at power-up (it is true with
 `SIM ON`). Later milestones add entries such as `ltc4150`, `markers`, `uart`.
+
+Since M4 the descriptor also has, at the top level:
+
+```json
+"autorange": { "up_mA": [6, 90], "down_mA": [4, 60], "fast_up_mA": [12, 140], "hold_ms": 5 },
+"dut_power": { "limit_mA": 1000 }
+```
 
 ## 5. Calibration (M6)
 

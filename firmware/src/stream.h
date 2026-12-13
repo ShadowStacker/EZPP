@@ -8,8 +8,8 @@ bool start();     // HELLO, EVENT STREAM=1, then data
 void stop();      // EVENT STREAM=0
 bool active();
 void poll();      // main loop: drain ACS and INA blocks, send STATUS / TIME_SYNC
-// Sends an EVENT packet now (only while streaming).
-void event(uint8_t kind, uint8_t a, uint16_t b, int32_t value);
+// Sends an ERROR packet (only while streaming). Same codes as the command port.
+void error(uint16_t code, const char* message);
 
 uint32_t packets_sent();
 uint32_t packets_dropped();

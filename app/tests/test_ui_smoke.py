@@ -25,4 +25,15 @@ def test_main_window_with_simulator():
     loop.exec()
     assert win.session.samples > 50_000
     assert win.card_peak.value.text().endswith("mA")
+    # Milestone 4: AUTO range, the lane and the DUT switch
+    win.range_box.setCurrentIndex(win.range_box.findData("AUTO"))
+    assert win.session.range_auto
+    win.dut_btn.click()
+    assert win.session.dut_on is False and win.dut_btn.text() == "DUT off"
+    win.dut_btn.click()
+    loop = QEventLoop()
+    QTimer.singleShot(600, loop.quit)
+    loop.exec()
+    assert win.range_box.itemText(0).startswith("Range AUTO · ")
+    assert win.session.dut_on is True
     win.close()

@@ -1,0 +1,24 @@
+// Auto-ranging and the ACS724 fast path (milestone 4).
+//
+// Every ACS724 sample goes through on_acs_sample() inside the ADC interrupt:
+// a 16-sample average trips the range up (and the DUT off, past the
+// overcurrent limit) within microseconds. Once per INA3221 cycle,
+// on_ina_cycle() runs the precise up/down decisions (lib/ezpp_core/autorange)
+// and keeps the fast path's trip levels lined up with the INA3221 by
+// tracking the ACS724's zero.
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+
+#include "autorange.h"
+#include "ina3221.h"
+
+namespace ranging {
+void reset();                                    // at stream start
+void on_acs_sample(uint16_t raw);                // ADC interrupt
+void on_ina_cycle(const ezpp::InaRecord* recs, size_t n, int64_t t_ready);  // main loop
+void refresh_limits();                           // after DUT:LIMIT changes
+float acs_zero_counts();
+bool fast_path_armed();
+const ezpp::AutoRangeConfig& config();
+}  // namespace ranging

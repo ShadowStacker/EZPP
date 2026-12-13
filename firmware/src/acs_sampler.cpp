@@ -3,6 +3,8 @@
 #include <ADC.h>
 #include <Arduino.h>
 
+#include "dut_power.h"
+#include "ranging.h"
 #include "simwave.h"
 #include "timebase.h"
 
@@ -17,6 +19,7 @@ volatile uint16_t g_drop_in_block = 0;
 volatile uint32_t g_overruns = 0;
 volatile uint16_t g_supply = 0xFFFF;
 volatile bool g_sim = false;
+volatile float g_sim_load_A = 0;
 volatile bool g_running = false;
 uint32_t g_rate = cfg::kAcsRateDefault;
 uint32_t g_sim_rng = 12345;
@@ -25,7 +28,11 @@ int64_t g_start_ns = 0;
 void adc_isr() {
   uint16_t v = static_cast<uint16_t>(g_adc.adc0->readSingle());
   const uint64_t idx = g_index;
-  if (g_sim) v = ezpp::sim_acs_raw(idx, g_rate, &g_sim_rng);
+  if (g_sim) {
+    const float amps = dut::on() ? ezpp::sim_current_at(idx, g_rate) + g_sim_load_A : 0.0f;
+    v = ezpp::sim_acs_raw_for(amps, &g_sim_rng);
+  }
+  ranging::on_acs_sample(v);  // fast up-ranging and overcurrent cut-off
 
   AcsBlock* b = g_cur;
   if (!b) {
@@ -104,6 +111,8 @@ uint32_t actual_rate_hz() { return g_rate; }
 int64_t start_ns() { return g_start_ns; }
 uint32_t overruns() { return g_overruns; }
 uint16_t last_supply_raw() { return g_supply; }
+void set_sim_load_A(float amps) { g_sim_load_A = amps; }
+float sim_load_A() { return g_sim_load_A; }
 
 void poll_supply() {
   if (g_sim) {

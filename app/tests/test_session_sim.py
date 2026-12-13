@@ -40,9 +40,6 @@ def test_command_errors(session):
         session.command("ACS:RATE 5")
     assert e.value.code == 102
     with pytest.raises(CommandError) as e:
-        session.command("RANGE AUTO")
-    assert e.value.code == 105  # milestone 4
-    with pytest.raises(CommandError) as e:
         session.command("RANGE MIDDLE")
     assert e.value.code == 102
     with pytest.raises(CommandError) as e:
@@ -134,3 +131,55 @@ def test_zero_against_ina(session):
     session.stop_stream()
     assert offset == pytest.approx(0.0, abs=1.5e-3)
     assert any("against the INA3221" in e.text for e in session.log)
+
+
+def test_dut_power_and_cycle(session):
+    assert session.dut_on is True and session.dut_limit_mA == 1000
+    session.start_stream()
+    assert wait_for(lambda: session.ina_cycles >= 100)
+    session.set_dut_power(False)
+    assert wait_for(lambda: any(e.text == "DUT power off" for e in session.log))
+    n = session.ina_cycles
+    assert wait_for(lambda: session.ina_cycles >= n + 60)
+    _, v = session.ina_buffer.latest(0.05)
+    assert np.nanmax(np.abs(v)) < 1.5e-3          # HIGH range: ±1 count of noise
+    session.power_cycle(200)                        # already off: comes back on after 200 ms
+    assert wait_for(lambda: session.dut_on is True, timeout=2)
+    session.stop_stream()
+    kinds = [m.kind for m in session.marks]
+    assert kinds.count(5) >= 2                      # DUT_POWER off and on marks for the lane
+
+
+def test_overcurrent_fault_reported(session):
+    session.start_stream()
+    assert wait_for(lambda: session.samples >= 20_000)
+    session.command("SIM:LOAD 1200")
+    assert wait_for(lambda: session.dut_fault_mA is not None)
+    assert 1000 <= session.dut_fault_mA <= 1150   # the average as it passed the limit
+    assert wait_for(lambda: session.dut_on is False)
+    assert any("OVERCURRENT" in e.text for e in session.log)
+    session.command("SIM:LOAD 0")
+    session.set_dut_power(True)
+    assert session.dut_fault_mA is None
+    session.stop_stream()
+
+
+def test_auto_range_session_history(session):
+    session.set_range("AUTO")
+    assert session.range_auto and session.command("RANGE:AUTO?") == "1"
+    session.start_stream()
+    assert wait_for(lambda: len(session.range_history) >= 3)   # HIGH at start, then switches
+    session.stop_stream()
+    assert session.range_history[0][0] == float("-inf")
+    assert session.range_history[0][1] == 2
+    session.set_range("MID")
+    assert not session.range_auto and session.range == "MID"
+
+
+def test_device_error_packet_is_logged(session):
+    import struct
+    from ezpp.protocol import PacketType
+    session.start_stream()
+    session.transport._emit(PacketType.ERROR, struct.pack("<H", 104) + b"INA3221 I2C error (1 so far)")
+    assert wait_for(lambda: any("Device error 104" in e.text for e in session.log))
+    session.stop_stream()

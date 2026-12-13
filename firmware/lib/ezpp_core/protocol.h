@@ -34,6 +34,11 @@ enum EventKind : uint8_t {
   kEvStream   = 7,
 };
 
+// EVENT FAULT codes (value carries the detail).
+enum FaultCode : uint8_t {
+  kFaultOvercurrent = 1,  // value: current in mA when the DUT was switched off
+};
+
 // CRC-16/CCITT-FALSE: poly 0x1021, init 0xFFFF, no reflection, no final XOR.
 uint16_t crc16(const uint8_t* data, size_t len, uint16_t crc = 0xFFFF);
 

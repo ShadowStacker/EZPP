@@ -5,7 +5,9 @@
 #include "acs_sampler.h"
 #include "config.h"
 #include "device.h"
+#include "events.h"
 #include "ina_reader.h"
+#include "ranging.h"
 #include "protocol.h"
 #include "timebase.h"
 
@@ -38,10 +40,10 @@ bool send(size_t len, bool must_send = false) {
 
 PacketWriter writer() { return PacketWriter(g_buf, sizeof g_buf); }
 
-void send_event(uint8_t kind, uint8_t a, uint16_t b, int32_t value) {
+void send_event(uint8_t kind, uint8_t a, uint16_t b, int32_t value, int64_t t_ns) {
   PacketWriter w = writer();
   w.begin(kEvent, g_seq + 1);
-  w.i64(timebase::now_ns());
+  w.i64(t_ns);
   w.u8(kind);
   w.u8(a);
   w.u16(b);
@@ -54,7 +56,7 @@ void send_hello() {
   w.begin(kHello, g_seq + 1);
   w.u16(kProtoVersion);
   w.u16(0);
-  char json[1024];
+  char json[1536];
   const size_t n = device::descriptor_json(json, sizeof json);
   w.bytes(json, n);
   send(w.finish(), true);
@@ -125,10 +127,14 @@ bool start() {
   g_dropped = 0;
   send_hello();
   const auto& s = device::settings();
+  events::Event e;
+  while (events::pop(&e)) {
+  }  // older than this stream
+  ranging::reset();
   if (!acs::start(s.acs_rate_hz, s.acs_avg, s.sim)) return false;
   ina::start(s.sim, acs::start_ns());
   g_active = true;
-  send_event(kEvStream, 1, 0, 0);
+  send_event(kEvStream, 1, 0, 0, timebase::now_ns());
   g_last_status_ms = millis();
   return true;
 }
@@ -138,7 +144,7 @@ void stop() {
   acs::stop();
   ina::stop();
   g_active = false;
-  send_event(kEvStream, 0, 0, 0);
+  send_event(kEvStream, 0, 0, 0, timebase::now_ns());
 }
 
 bool active() { return g_active; }
@@ -148,6 +154,10 @@ void poll() {
   if (ms - g_last_supply_ms >= cfg::kSupplyPeriodMs) {
     g_last_supply_ms = ms;
     acs::poll_supply();
+  }
+  events::Event e;
+  while (events::pop(&e)) {
+    if (g_active) send_event(e.kind, e.a, e.b, e.value, e.t_ns);
   }
   if (!g_active) return;
 
@@ -167,8 +177,13 @@ void poll() {
   }
 }
 
-void event(uint8_t kind, uint8_t a, uint16_t b, int32_t value) {
-  if (g_active) send_event(kind, a, b, value);
+void error(uint16_t code, const char* message) {
+  if (!g_active) return;
+  PacketWriter w = writer();
+  w.begin(kError, g_seq + 1);
+  w.u16(code);
+  w.bytes(message, strlen(message));
+  send(w.finish(), true);
 }
 
 uint32_t packets_sent() { return g_sent; }

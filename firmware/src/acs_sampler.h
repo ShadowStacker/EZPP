@@ -30,4 +30,9 @@ uint32_t overruns();         // blocks lost because the ring was full
 // Main loop: refresh the 5 V supply reading (slow, ADC2).
 void poll_supply();
 uint16_t last_supply_raw();
+
+// SIM mode only: an extra constant load added to the simulated waveform
+// (to try out auto-ranging and the overcurrent cut-off without hardware).
+void set_sim_load_A(float amps);
+float sim_load_A();
 }  // namespace acs

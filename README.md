@@ -4,11 +4,13 @@ A low-cost current and power profiler for battery-powered devices (built for
 nRF52 and ESP32 LoRa mesh nodes), made from inexpensive modules around a
 **Teensy 4.0**, with a Windows app for control, live view and analysis.
 
-> **Status: milestones 1–3.** The firmware streams the ACS724 fast path and
-> the INA3221 precise path over USB, with manual range switching (LOW / MID /
-> HIGH). The app shows both traces live, joins the three shunt ranges into one
-> accurate trace, and reports current, voltage and power. Auto-ranging,
-> recording and the rest of the design are next (see [Roadmap](#roadmap)).
+> **Status: milestones 1–4.** The firmware streams the ACS724 fast path and
+> the INA3221 precise path over USB, switches ranges by itself (auto-ranging)
+> or on command, and controls the DUT's power with an overcurrent cut-off.
+> The app shows both traces live, joins the three shunt ranges into one
+> accurate trace, shows a range lane, and reports current, voltage and power.
+> LTC4150, markers, serial-log capture, recording and the rest are next (see
+> [Roadmap](#roadmap)).
 
 ## Repository layout
 
@@ -64,10 +66,23 @@ DUT supply + ─ polyfuse ─ LTC4150 ─ CH1 0.1 Ω ─ CH2 1 Ω ─ CH3 10 Ω 
 | MID | high | low | CH2, 1 Ω | up to ~100 mA | 40 µA |
 | HIGH | high | high | CH1, 0.1 Ω | up to ~1 A (lowest voltage drop) | 400 µA |
 
-The firmware starts in **HIGH**. In a lower range, a current above the range
-saturates the fine channel; the app then automatically uses the next channel
-that still carries the current (in LOW, a 122 mA transmit pulse is measured
-on CH2). Automatic switching arrives in milestone 4.
+The firmware starts in **HIGH**, manual. In a lower range, a current above
+the range saturates the fine channel; the app then uses the next channel that
+still carries the current (in LOW, a 122 mA transmit pulse is measured on CH2).
+
+**Auto-ranging** (`RANGE AUTO`, while streaming) uses both sensors: the
+ACS724 trips the range up within about 0.2 ms when a spike would overload the
+shunt (above 12 mA in LOW, 140 mA in MID), and the INA3221 moves it up past
+6 mA / 90 mA, or down after the current stayed below 4 mA / 60 mA for 5 ms.
+Details in [`docs/spec.md` §3.1](docs/spec.md#31-auto-ranging-m4).
+
+### DUT power switch
+
+A third AO3401 + 2N7002 pair, last in the current path (after the ACS724),
+driven by Teensy **pin 6** (high = DUT on). The DUT is switched on as soon as
+the firmware starts. While streaming, the firmware switches it off within
+about 0.2 ms if the current passes the limit (`DUT:LIMIT`, default 1000 mA).
+Without the FET fitted, pin 6 simply does nothing.
 
 The other pins are already reserved for later milestones; see
 [`firmware/src/config.h`](firmware/src/config.h).
@@ -92,9 +107,11 @@ binary data stream. You can talk to the command port with any serial terminal
 INA?             → OK 1,0,0          (1 = INA3221 found)
 INA:READ?        → OK 1.240,0.880,0.000,4.976,4.968,4.960
                    (shunt mV on CH1–CH3, then bus volts: handy for checking wiring)
-RANGE MID        → OK
+RANGE AUTO       → OK      (or LOW / MID / HIGH for a fixed range)
+DUT:PWR CYCLE 500 → OK     (DUT off for 0.5 s, then on again)
 ACS:RATE 50000   → OK
 SIM ON           → OK      (on-device test signal instead of the sensors)
+SIM:LOAD 50      → OK      (adds 50 mA to the test signal: watch it range up)
 STREAM START     → OK
 ```
 
@@ -116,7 +133,14 @@ ezpp --sim                    # start straight away with the built-in simulator
 - **On-device test signal:** connect to the real Teensy, tick the box, press
   Start. The firmware sends the same synthetic waveform, which tests the USB
   link and the app without any sensor attached.
-- **Range:** pick LOW / MID / HIGH in the toolbar, also while streaming.
+- **Range:** AUTO, or a fixed LOW / MID / HIGH, also while streaming. In AUTO
+  the box shows the range in use, e.g. "Range AUTO · MID".
+- **Range lane** (under the plot): which range was in use when (green LOW,
+  blue MID, amber HIGH), red ticks where an INA3221 reading could not be used
+  because it straddled a range switch, and a dark-red strip while the DUT was
+  switched off (a red marker where an overcurrent fault hit).
+- **DUT on / off, Power cycle:** the DUT power switch. After an overcurrent
+  fault the button turns red; press it to switch the DUT on again.
 - **Traces:** amber is the ACS724 (fast, shows every spike), blue is the
   INA3221 (slower, ~460 readings/s, but far more accurate). The Now, Average
   and Minimum cards use the INA3221 when it is present; Peak always uses the
@@ -134,7 +158,7 @@ Run the tests with `pytest app`.
 | 1 | Dual Serial, commands, status packets | Protocol decoder, simulator, connect | ✅ |
 | 2 | ACS724 sampling (timer-triggered ADC) | Live plot, stats | ✅ |
 | 3 | INA3221 driver + INA packets, manual ranges | Conversion, range joining, INA trace | ✅ |
-| 4 | Auto-ranging, DUT power switch | Range lane, invalid-sample marking | |
+| 4 | Auto-ranging, DUT power switch, overcurrent cut-off | Range lane, invalid-sample marking, DUT controls | ✅ |
 | 5 | LTC4150, markers, DUT serial-log capture | Events, serial-log pane, rules | |
 | 6 | Calibration in EEPROM | Calibration wizard | |
 | 7 | | `.h5` recording, reopening, fast zoom | |

@@ -78,6 +78,10 @@ INA_RECORD = np.dtype([
 assert INA_RECORD.itemsize == 12
 
 
+class FaultCode(IntEnum):
+    OVERCURRENT = 1   # value: mA when the DUT was switched off
+
+
 class InaFlag:
     VALID = 0x01
     OVERFLOW = 0x02

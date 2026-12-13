@@ -46,12 +46,17 @@ void sim_ina(const SimInaModel& m, float amps, uint8_t range, uint32_t* rng, int
   }
 }
 
-uint16_t sim_acs_raw(uint64_t index, uint32_t rate_hz, uint32_t* rng) {
-  // Position in the 4 s cycle, in permille.
+float sim_current_at(uint64_t index, uint32_t rate_hz) {
   const uint64_t cycle = static_cast<uint64_t>(rate_hz) * kSimCycleMs / 1000;
   const uint32_t pos = cycle ? static_cast<uint32_t>((index % cycle) * 1000 / cycle) : 0;
-  float amps = sim_current_A(pos);
+  return sim_current_A(pos);
+}
 
+uint16_t sim_acs_raw(uint64_t index, uint32_t rate_hz, uint32_t* rng) {
+  return sim_acs_raw_for(sim_current_at(index, rate_hz), rng);
+}
+
+uint16_t sim_acs_raw_for(float amps, uint32_t* rng) {
   // Noise: sum of two uniform values (triangular), ±7 mA peak, σ ≈ 2.9 mA,
   // similar to a real ACS724 at full bandwidth.
   *rng = *rng * 1664525u + 1013904223u;

@@ -7,6 +7,10 @@ of sleep, BLE spikes, a 122 mA transmit and a 6.1 mA receive window. The
 INA3221 model matches sim_ina() there too, including range switching, shunt
 overflow and the bypass FETs.
 
+Like the firmware it also does auto-ranging (fast ACS724 trips and precise
+INA3221 decisions, with the same logic: ezpp.core.autorange), the DUT power
+switch and the overcurrent cut-off. SIM:LOAD adds a constant load.
+
 Faults can be injected to exercise the app's error handling.
 """
 
@@ -19,6 +23,7 @@ import time
 import numpy as np
 
 from ezpp import __version__
+from ezpp.core.autorange import HIGH, LOW, AutoRanger, fast_target, join_cycle
 from ezpp.protocol import (
     RANGE_NAMES, EventKind, InaFlag, PacketType, Status, encode_acs_block, encode_event,
     encode_hello, encode_ina_block, encode_packet, encode_status, PROTO_VERSION,
@@ -34,6 +39,10 @@ INA_CT_SHUNT_MIN_US = 332
 INA_AVG = (1, 4, 16, 64, 128, 256, 512, 1024)
 INA_BLOCK_CYCLES = 32
 INA_BLOCK_MAX_AGE_S = 0.05
+INA_KEEP_RECORDS = 6    # last 2 cycles stay pending: a fast switch may still flag them
+FAST_WINDOW = 16        # ACS724 samples averaged by the fast path
+DUT_LIMIT_DEFAULT_MA = 1000
+NEVER = 1 << 62
 RANGE_SETTLE_NS = 100_000
 # IN_CIRCUIT[ch - 1][range]: is the channel's shunt carrying the current?
 IN_CIRCUIT = np.array([[1, 1, 1], [1, 1, 0], [1, 0, 0]], dtype=bool)
@@ -98,6 +107,7 @@ class SimTransport:
         self._replies: collections.deque[str] = collections.deque()
         self._data = bytearray()
         self._cv = threading.Condition()
+        self._lock = threading.RLock()    # device state: commands vs. the generator thread
         self._rng = np.random.default_rng(seed)
         self._noise = noise_A
         self._limit = buffer_limit
@@ -106,21 +116,37 @@ class SimTransport:
 
         self.rate = 100_000
         self.avg = 4
-        self.range = 2  # HIGH, like the firmware after power-up
+        # Range: HIGH and manual, like the firmware after power-up
+        self.range = HIGH
+        self.range_auto = False
+        self.ranger = AutoRanger()
+        self._range_switch_ns = -NEVER
+        self._seen_switch = -NEVER
+        # INA3221
         self.ina_ct = (588, 140)
         self.ina_avg = 1
         self.ina_bus = True
         self.ina_present = True
         self.ina_model = SimInaModel()
-        self._range_switch_ns = -(1 << 62)
         self._ina_cycles = 0
-        self._ina_pending: list[tuple] = []
+        self._ina_pending: list[list] = []
         self._ina_last_flush = 0.0
+        # DUT power switch (on at power-up) and the extra simulated load
+        self.dut_on = True
+        self.dut_limit_mA = DUT_LIMIT_DEFAULT_MA
+        self.dut_fault_mA: int | None = None
+        self._load_hist_t = [-NEVER]
+        self._load_hist_A = [0.0]
+        self._dut_hist_t = [-NEVER]
+        self._dut_hist_on = [True]
+        self._dut_on_at_ns: int | None = None
+        # Stream
         self.streaming = False
         self._seq = 0
         self._sent = 0
         self._dropped = 0
-        self._produced = 0   # samples generated since stream start
+        self._produced = 0   # ACS samples generated since stream start
+        self._acs_tail = np.zeros(0)
         self._start_ns = 0
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
@@ -128,7 +154,8 @@ class SimTransport:
 
     # ------------------------------------------------------------ transport API
     def send_line(self, line: str) -> None:
-        reply = self._handle(line.strip())
+        with self._lock:
+            reply = self._handle(line.strip())
         if reply is not None:
             with self._cv:
                 self._replies.append(reply)
@@ -178,6 +205,7 @@ class SimTransport:
         return (self.ina_avg - 1) * self.ina_slot_ns() * 3 + self.ina_ct[0] * 1000
 
     def descriptor(self) -> dict:
+        c = self.ranger.cfg
         sensors = [{
             "id": "acs724", "kind": "fast_current", "pin": "A0", "adc_bits": 12,
             "vref_V": 3.3, "divider": 0.6667, "sens_V_per_A": 0.4, "zero_V": 2.5,
@@ -195,17 +223,25 @@ class SimTransport:
                 {"ch": 3, "shunt_ohm": 10.0, "ranges": [0]},
             ],
         }]
+        mA = lambda pair: [round(x * 1e3, 3) for x in pair]  # noqa: E731
         return {
             "proto": PROTO_VERSION, "fw": f"sim-{__version__}", "board": "simulator",
-            "serial": "SIM0001", "ranges": list(RANGE_NAMES), "sensors": sensors, "sim": True,
+            "serial": "SIM0001", "ranges": list(RANGE_NAMES), "sensors": sensors,
+            "autorange": {"up_mA": mA(c.up_A), "down_mA": mA(c.down_A),
+                          "fast_up_mA": mA(c.fast_up_A), "hold_ms": c.hold_ns / 1e6},
+            "dut_power": {"limit_mA": self.dut_limit_mA},
+            "sim": True,
         }
 
+    # -------------------------------------------------------------- commands
     def _handle(self, line: str) -> str | None:
         parts = line.split()
         if not parts:
             return None
         k = parts[0].upper()
         args = parts[1:]
+        if not self.streaming:
+            self._service_dut_timer(self.now_ns())
         if k == "*IDN?":
             return f"OK EZPP,simulator,SIM0001,sim-{__version__}"
         if k == "SYS:VER?":
@@ -220,19 +256,69 @@ class SimTransport:
                 return "ERR 100 missing argument"
             a = args[0].upper()
             if a == "AUTO":
-                return "ERR 105 auto-ranging arrives in milestone 4"
+                if not self.ina_present:
+                    return "ERR 103 auto-ranging needs the INA3221"
+                self.range_auto = True
+                return "OK"
             if a not in RANGE_NAMES:
-                return "ERR 102 expected LOW, MID or HIGH"
-            self._set_range(RANGE_NAMES.index(a))
+                return "ERR 102 expected AUTO, LOW, MID or HIGH"
+            self.range_auto = False
+            self._switch(RANGE_NAMES.index(a), self.now_ns(), auto=False)
             return "OK"
         if k == "RANGE?":
             return f"OK {RANGE_NAMES[self.range]}"
+        if k == "RANGE:AUTO?":
+            return f"OK {int(self.range_auto)}"
+        if k == "DUT:PWR":
+            if not args:
+                return "ERR 100 missing argument"
+            a = args[0].upper()
+            now = self.now_ns()
+            if a == "CYCLE":
+                ms = 1000
+                if len(args) > 1:
+                    if not args[1].isdigit() or not 10 <= int(args[1]) <= 60_000:
+                        return "ERR 102 off time must be 10..60000 ms"
+                    ms = int(args[1])
+                self._set_dut(False, now)
+                self._dut_on_at_ns = now + ms * 1_000_000
+                return "OK"
+            if a in ("ON", "1", "OFF", "0"):
+                on = a in ("ON", "1")
+                self._dut_on_at_ns = None
+                if on:
+                    self.dut_fault_mA = None
+                self._set_dut(on, now)
+                return "OK"
+            return "ERR 102 expected ON, OFF or CYCLE"
+        if k == "DUT:PWR?":
+            return f"OK {int(self.dut_on)}"
+        if k == "DUT:LIMIT":
+            if not args:
+                return "ERR 100 missing argument"
+            if not args[0].isdigit() or not 50 <= int(args[0]) <= 3000:
+                return "ERR 102 limit must be 50..3000 mA"
+            self.dut_limit_mA = int(args[0])
+            return "OK"
+        if k == "DUT:LIMIT?":
+            return f"OK {self.dut_limit_mA}"
+        if k == "DUT:FAULT?":
+            return "OK 0" if self.dut_fault_mA is None else f"OK 1,{self.dut_fault_mA}"
+        if k == "SIM:LOAD":
+            if not args:
+                return "ERR 100 missing argument"
+            if not args[0].isdigit() or int(args[0]) > 3000:
+                return "ERR 102 load must be 0..3000 mA"
+            self.set_load(int(args[0]) * 1e-3, self.now_ns())
+            return "OK"
+        if k == "SIM:LOAD?":
+            return f"OK {round(self.sim_load_A * 1e3)}"
         if k == "INA?":
             return f"OK {int(self.ina_present)},0,0"
         if k == "INA:READ?":
             if not self.ina_present:
                 return "ERR 104 INA3221 not found or not answering"
-            amps = sim_current_A(np.array([self._cycle_pos(self.now_ns())]))
+            amps = self._amps_at(np.array([self.now_ns()]))
             sh, bus = self.ina_model.read(amps, self.range, self._rng)
             vals = [f"{x * 0.04:.3f}" for x in sh[0]] + [f"{x * 0.008:.3f}" for x in bus[0]]
             return "OK " + ",".join(vals)
@@ -305,11 +391,11 @@ class SimTransport:
             return f"OK {self.avg}"
         if k == "SIM?":
             return "OK 1"
-        if k in ("DUT:PWR", "CAL:ZERO", "UART:BAUD"):
+        if k in ("CAL:ZERO", "UART:BAUD"):
             return "ERR 105 not implemented yet"
         return "ERR 101 unknown command"
 
-    # ---------------------------------------------------------------- stream
+    # ------------------------------------------------------------ device state
     def _emit(self, ptype: int, payload: bytes, must_send: bool = False) -> None:
         self._seq = (self._seq + 1) & 0xFFFF
         if self.drop_every and self._seq % self.drop_every == 0 and not must_send:
@@ -326,72 +412,186 @@ class SimTransport:
             self._sent += 1
             self._cv.notify_all()
 
-    def _set_range(self, r: int) -> None:
+    def _event(self, t_ns: int, kind: int, a: int = 0, b: int = 0, value: int = 0) -> None:
+        if self.streaming:
+            self._emit(PacketType.EVENT, encode_event(int(t_ns), kind, a, b, value), must_send=True)
+
+    def _switch(self, r: int, t_ns: int, auto: bool) -> None:
+        """Change range at device time t_ns (like range::switch_to)."""
         if r == self.range:
             return
         old, self.range = self.range, r
-        self._range_switch_ns = self.now_ns()
-        if self.streaming:
-            self._emit(PacketType.EVENT, encode_event(self.now_ns(), EventKind.RANGE, r, old),
-                       must_send=True)
+        self._range_switch_ns = int(t_ns)
+        # INA records still pending whose window reaches past the switch were
+        # measured across it (the generator is up to one ACS block behind).
+        half = self.ina_window_ns() // 2
+        for rec in self._ina_pending:
+            if rec[0] + half >= t_ns - RANGE_SETTLE_NS:
+                rec[3] = (rec[3] | InaFlag.RANGE_SWITCH) & ~InaFlag.VALID
+        self._event(t_ns, EventKind.RANGE, r, old, int(auto))
+
+    def _set_dut(self, on: bool, t_ns: int) -> None:
+        if on == self.dut_on:
+            return
+        self.dut_on = on
+        self._dut_hist_t.append(int(t_ns))
+        self._dut_hist_on.append(on)
+        self._event(t_ns, EventKind.DUT_POWER, int(on))
+
+    @property
+    def sim_load_A(self) -> float:
+        return self._load_hist_A[-1]
+
+    def set_load(self, amps: float, t_ns: int) -> None:
+        """Extra constant load from device time t_ns on (SIM:LOAD)."""
+        with self._lock:
+            self._load_hist_t.append(int(t_ns))
+            self._load_hist_A.append(float(amps))
+
+    def _service_dut_timer(self, now_ns: int) -> None:
+        if self._dut_on_at_ns is not None and now_ns >= self._dut_on_at_ns:
+            t, self._dut_on_at_ns = self._dut_on_at_ns, None
+            self._set_dut(True, t)
 
     def _cycle_pos(self, t_ns) -> np.ndarray:
         """Position in the 4 s waveform cycle (permille) at device time t_ns."""
         cycle = int(CYCLE_S * 1e9)
         return ((np.asarray(t_ns, dtype=np.int64) - self._start_ns) % cycle) * 1000 // cycle
 
-    def _ina_cycles_until(self, now_ns: int) -> None:
-        """Generate every INA3221 cycle that has completed by now_ns."""
-        if not self.ina_present:
-            return
+    def _amps_at(self, t_ns) -> np.ndarray:
+        """True DUT current at device times t_ns: waveform + load, 0 while off."""
+        t = np.asarray(t_ns, dtype=np.int64)
+        on = np.asarray(self._dut_hist_on)[np.searchsorted(self._dut_hist_t, t, side="right") - 1]
+        load = np.asarray(self._load_hist_A)[np.searchsorted(self._load_hist_t, t, side="right") - 1]
+        return np.where(on, sim_current_A(self._cycle_pos(t)) + load, 0.0)
+
+    # ---------------------------------------------------------------- stream
+    def _advance_to(self, now_ns: int) -> None:
+        """Generate everything up to now_ns, in time order: ACS724 blocks,
+        INA3221 cycles and the power-cycle timer can all change the state
+        the others see (range, DUT power)."""
+        with self._lock:
+            acs_ns = 1_000_000_000 / self.rate
+            cyc = self.ina_cycle_ns()
+            while True:
+                # Each item has a key (the earliest time it can affect) and is
+                # ready once complete. Work strictly in key order and stop at
+                # the first item that is not complete yet; an ACS block is keyed
+                # by its first sample, so a fast-path trip inside it is seen
+                # before an INA3221 cycle that ends later in the same block.
+                acs_key = self._start_ns + int(self._produced * acs_ns)
+                acs_end = self._start_ns + int((self._produced + BLOCK - 1) * acs_ns)
+                ina_key = self._start_ns + (self._ina_cycles + 1) * cyc if self.ina_present else NEVER
+                dut_key = self._dut_on_at_ns if self._dut_on_at_ns is not None else NEVER
+                key = min(acs_key, ina_key, dut_key)
+                if key == dut_key:
+                    if dut_key > now_ns:
+                        break
+                    self._service_dut_timer(dut_key)
+                elif key == acs_key:
+                    if acs_end > now_ns:
+                        break
+                    self._acs_block()
+                else:
+                    if ina_key > now_ns:
+                        break
+                    self._ina_cycle()
+
+    def _acs_block(self) -> None:
+        idx = self._produced + np.arange(BLOCK, dtype=np.int64)
+        t = self._start_ns + idx * 1_000_000_000 // self.rate
+        noise = (self._rng.random(BLOCK) + self._rng.random(BLOCK) - 1.0) * self._noise
+
+        def fast_average(a: np.ndarray) -> np.ndarray:
+            """16-sample moving average ending at each sample (NaN until filled)."""
+            hist = np.concatenate([self._acs_tail, a])
+            cs = np.concatenate([[0.0], np.cumsum(hist)])
+            m = (cs[FAST_WINDOW:] - cs[:-FAST_WINDOW]) / FAST_WINDOW  # ends at hist[15:]
+            out = np.full(BLOCK, np.nan)
+            first = max(0, FAST_WINDOW - 1 - len(self._acs_tail))
+            out[first:] = m[first + len(self._acs_tail) - (FAST_WINDOW - 1):]
+            return out
+
+        amps = self._amps_at(t) + noise
+        avg = fast_average(amps)
+        # Overcurrent cut-off
+        if self.dut_on:
+            over = np.flatnonzero(avg >= self.dut_limit_mA * 1e-3)
+            if len(over):
+                k = int(over[0])
+                self.dut_fault_mA = int(round(avg[k] * 1e3))
+                self._dut_on_at_ns = None
+                self._event(t[k], EventKind.FAULT, 1, 0, self.dut_fault_mA)
+                self._set_dut(False, int(t[k]) + 1)
+                amps = self._amps_at(t) + noise
+                avg = fast_average(amps)
+        # Fast up-ranging
+        if self.range_auto and self.ina_present:
+            j0 = 0
+            while self.range < HIGH:
+                thr = self.ranger.cfg.fast_up_A[0 if self.range == LOW else 1]
+                hits = np.flatnonzero(avg[j0:] >= thr)
+                if not len(hits):
+                    break
+                k = j0 + int(hits[0])
+                self._switch(fast_target(self.ranger.cfg, self.range, avg[k]), int(t[k]), auto=True)
+                j0 = k + 1
+        volts = (2.5 + 0.4 * amps) * (2 / 3)
+        raw = np.clip(volts * 4095 / 3.3 + 0.5, 0, 4095).astype(np.uint16)
+        self._emit(PacketType.ACS_BLOCK,
+                   encode_acs_block(int(t[0]), 1_000_000_000 // self.rate, raw, SUPPLY_RAW_5V))
+        self._acs_tail = amps[-(FAST_WINDOW - 1):]
+        self._produced += BLOCK
+
+    def _ina_cycle(self) -> None:
+        k = self._ina_cycles
         cyc = self.ina_cycle_ns()
-        due = (now_ns - self._start_ns) // cyc
-        n = int(due - self._ina_cycles)
-        if n <= 0:
-            return
-        ready = self._start_ns + (self._ina_cycles + 1 + np.arange(n, dtype=np.int64)) * cyc
+        ready = self._start_ns + (k + 1) * cyc
         start = ready - cyc
         win = self.ina_window_ns()
         offs = np.linspace(-win / 2, win / 2, 8).astype(np.int64)
         switched = self._range_switch_ns + RANGE_SETTLE_NS > start
-        flags_base = InaFlag.SIMULATED | (InaFlag.BUS_VALID if self.ina_bus else 0)
+        rng = self.range
+        recs = []
         for ch in (1, 2, 3):
             mid = start + self.ina_center_ns(ch)
-            amps = sim_current_A(self._cycle_pos(mid[:, None] + offs[None, :])).mean(axis=1)
-            shunt, bus = self.ina_model.read(amps, self.range, self._rng)
-            s, b = shunt[:, ch - 1], bus[:, ch - 1]
-            over = (s >= 4095) | (s <= -4096)
-            flags = np.full(n, flags_base, dtype=np.uint8)
-            flags |= np.where(over, InaFlag.OVERFLOW, 0).astype(np.uint8)
-            flags |= np.where(switched, InaFlag.RANGE_SWITCH, 0).astype(np.uint8)
-            flags |= np.where(~over & ~switched, InaFlag.VALID, 0).astype(np.uint8)
-            cycle_no = (self._ina_cycles + np.arange(n)) & 0xFF
-            self._ina_pending.append((mid, ch, flags, cycle_no, s, b if self.ina_bus else 0 * b,
-                                      self.range))
-        self._ina_cycles += n
+            amps = self._amps_at(mid + offs).mean()
+            shunt, bus = self.ina_model.read(np.array([amps]), rng, self._rng)
+            s, b = int(shunt[0, ch - 1]), int(bus[0, ch - 1])
+            over = s >= 4095 or s <= -4096
+            flags = InaFlag.SIMULATED | (InaFlag.BUS_VALID if self.ina_bus else 0)
+            flags |= InaFlag.OVERFLOW if over else 0
+            flags |= InaFlag.RANGE_SWITCH if switched else 0
+            flags |= InaFlag.VALID if not (over or switched) else 0
+            self._ina_pending.append([mid, ch, rng, flags, k & 0xFF, s, b if self.ina_bus else 0])
+            recs.append((ch, rng, flags, s))
+        self._ina_cycles += 1
+        if self.range_auto:  # the precise path, as in ranging::on_ina_cycle
+            if self._range_switch_ns != self._seen_switch:
+                self.ranger.note_switch(self._range_switch_ns)
+                self._seen_switch = self._range_switch_ns
+            nxt = self.ranger.on_cycle(rng, join_cycle(recs), ready)
+            if nxt != rng:
+                self._switch(nxt, ready, auto=True)
+                self._seen_switch = ready
+                self.ranger.note_switch(ready)
 
     def _ina_flush(self, force: bool = False) -> None:
-        if not self._ina_pending:
-            return
-        cycles = len(self._ina_pending[0][0]) * len(self._ina_pending) // 3
-        if not force and cycles < INA_BLOCK_CYCLES \
-                and time.monotonic() - self._ina_last_flush < INA_BLOCK_MAX_AGE_S:
-            return
-        # Interleave the per-channel arrays back into cycle order (ch1, ch2, ch3, …).
-        t = np.concatenate([p[0] for p in self._ina_pending])
-        ch = np.concatenate([np.full(len(p[0]), p[1], np.uint8) for p in self._ina_pending])
-        fl = np.concatenate([p[2] for p in self._ina_pending])
-        cy = np.concatenate([p[3] for p in self._ina_pending])
-        sh = np.concatenate([p[4] for p in self._ina_pending])
-        bu = np.concatenate([p[5] for p in self._ina_pending])
-        rg = np.concatenate([np.full(len(p[0]), p[6], np.uint8) for p in self._ina_pending])
-        self._ina_pending.clear()
-        self._ina_last_flush = time.monotonic()
-        order = np.argsort(t, kind="stable")
-        for i in range(0, len(order), INA_BLOCK_CYCLES * 3):
-            o = order[i:i + INA_BLOCK_CYCLES * 3]
+        with self._lock:
+            keep = 0 if force else INA_KEEP_RECORDS
+            n = len(self._ina_pending) - keep
+            if n <= 0:
+                return
+            if not force and n < INA_BLOCK_CYCLES * 3 \
+                    and time.monotonic() - self._ina_last_flush < INA_BLOCK_MAX_AGE_S:
+                return
+            out, self._ina_pending = self._ina_pending[:n], self._ina_pending[n:]
+            self._ina_last_flush = time.monotonic()
+        a = np.array(out, dtype=np.int64)
+        for i in range(0, len(a), INA_BLOCK_CYCLES * 3):
+            c = a[i:i + INA_BLOCK_CYCLES * 3]
             self._emit(PacketType.INA_BLOCK,
-                       encode_ina_block(t[o], ch[o], rg[o], fl[o], cy[o], sh[o], bu[o]))
+                       encode_ina_block(c[:, 0], c[:, 1], c[:, 2], c[:, 3], c[:, 4], c[:, 5], c[:, 6]))
 
     def _start_stream(self) -> None:
         if self.streaming:
@@ -402,9 +602,12 @@ class SimTransport:
         self._ina_cycles = 0
         self._ina_pending.clear()
         self._ina_last_flush = time.monotonic()
+        self._acs_tail = np.zeros(0)
+        self.ranger.reset()
+        self._seen_switch = self._range_switch_ns
         self._start_ns = self.now_ns()
         self.streaming = True
-        self._emit(PacketType.EVENT, encode_event(self.now_ns(), EventKind.STREAM, 1), must_send=True)
+        self._event(self.now_ns(), EventKind.STREAM, 1)
         self._stop.clear()
         self._thread = threading.Thread(target=self._run, name="ezpp-sim", daemon=True)
         self._thread.start()
@@ -415,20 +618,13 @@ class SimTransport:
         self._stop.set()
         if self._thread and self._thread is not threading.current_thread():
             self._thread.join(timeout=2)
+        self._event(self.now_ns(), EventKind.STREAM, 0)
         self.streaming = False
-        self._emit(PacketType.EVENT, encode_event(self.now_ns(), EventKind.STREAM, 0), must_send=True)
 
     def _run(self) -> None:
-        dt_ns = 1_000_000_000 // self.rate
         last_status = time.monotonic()
         while not self._stop.is_set():
-            due = (self.now_ns() - self._start_ns) * self.rate // 1_000_000_000
-            while self._produced + BLOCK <= due and not self._stop.is_set():
-                raw = sim_acs_raw(self._produced, BLOCK, self.rate, self._rng, self._noise)
-                t0 = self._start_ns + self._produced * 1_000_000_000 // self.rate
-                self._emit(PacketType.ACS_BLOCK, encode_acs_block(t0, dt_ns, raw, SUPPLY_RAW_5V))
-                self._produced += BLOCK
-            self._ina_cycles_until(self.now_ns())
+            self._advance_to(self.now_ns())
             self._ina_flush()
             if time.monotonic() - last_status >= 1.0:
                 last_status = time.monotonic()
