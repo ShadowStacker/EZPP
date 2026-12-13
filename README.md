@@ -4,15 +4,17 @@ A low-cost current and power profiler for battery-powered devices (built for
 nRF52 and ESP32 LoRa mesh nodes), made from inexpensive modules around a
 **Teensy 4.0**, with a Windows app for control, live view and analysis.
 
-> **Status: milestones 1–6.** The firmware streams the ACS724 fast path and
+> **Status: milestones 1–7.** The firmware streams the ACS724 fast path and
 > the INA3221 precise path over USB, switches ranges by itself (auto-ranging)
 > or on command, controls the DUT's power with an overcurrent cut-off,
 > time-stamps what the DUT does (its serial log, four marker inputs, the
 > LTC4150 coulomb counter) and keeps a calibration in its EEPROM. The app
 > shows both traces live, joins the three shunt ranges into one accurate
 > trace, lines the DUT's log up with the current (UART rules turn log lines
-> into events), cross-checks the charge three ways, and has a calibration
-> wizard. Recording and the rest are next (see [Roadmap](#roadmap)).
+> into events), cross-checks the charge three ways, has a calibration wizard,
+> and records everything to `.h5` files that reopen with fast zoom from hours
+> down to single samples. Triggers, fusion, export and the rest are next (see
+> [Roadmap](#roadmap)).
 
 ## Repository layout
 
@@ -199,7 +201,7 @@ ezpp --sim                    # start straight away with the built-in simulator
   Meshtastic-style log and drives M0 (transmit), M1 (receive) and M2 (BLE
   spikes), so all of this can be tried without hardware.
 - The app remembers the rules, marker names and capture settings.
-- **Calibrate…:** a six-step wizard. You need a multimeter and a few
+- **Device › Calibrate…:** a six-step wizard. You need a multimeter and a few
   resistors (0.1 % if you can; e.g. 1 kΩ, 390 Ω, 100 Ω, 47 Ω, 22 Ω 1 W at
   3.3 V). Step 1 measures every channel's offset with the DUT switched off;
   steps 2–4 lock the LOW, MID and HIGH ranges while you type in what the
@@ -210,6 +212,20 @@ ezpp --sim                    # start straight away with the built-in simulator
   reprocessed. The status bar shows its date ("uncalibrated" until then).
   The simulator is deliberately 0.3–0.7 % off and has a "Simulator: load"
   box in the wizard, so you can try it without hardware.
+- **● Rec** records everything that arrives (both current paths raw, events,
+  the serial log, the descriptor, calibration and settings) to an `.h5` file
+  in `Documents/EZPP` (you can change the folder, and name the DUT). The
+  button shows the time and size while recording; press it again or stop the
+  stream to finish. About 375 MB per hour at 100 kSPS. The file is flushed
+  every second and can be opened while it is still growing; a crash loses at
+  most the last second or two. Format: [`docs/spec.md` §6](docs/spec.md#6-recording-format-h5-format-10-m7).
+- **File › Open recording…** opens a recording in its own window: wheel to
+  zoom, drag to pan, *Fit all*. Zoomed out it reads a pre-computed overview,
+  zoomed in the raw samples, so an hour-long file stays instant. Cards show
+  the visible span's average, minimum, peak, charge, energy and voltage; the
+  lanes, UART log and Events work as in the live view (click a line to
+  centre it). UART rules are re-run with your current rules, so improving
+  them improves old recordings too.
 - **Zero:** removes the ACS724's offset. With an INA3221 it lines the ACS724
   up with the INA3221, so the device under test can stay on; without one,
   switch the device off first. Use it for the ACS724's drift; the wizard
@@ -227,6 +243,6 @@ Run the tests with `pytest app`.
 | 4 | Auto-ranging, DUT power switch, overcurrent cut-off | Range lane, invalid-sample marking, DUT controls | ✅ |
 | 5 | LTC4150, markers, DUT serial-log capture | Events, serial-log pane, rules | ✅ |
 | 6 | Calibration in EEPROM | Calibration wizard | ✅ |
-| 7 | | `.h5` recording, reopening, fast zoom | |
+| 7 | | `.h5` recording, reopening, fast zoom | ✅ |
 | 8 | Triggers on the device | Fusion, states, capture modes | |
 | 9 | | Export, Compare, Windows `.exe` | |

@@ -1,6 +1,7 @@
-"""Main window — milestones 1–6: connect, stream, view both current paths,
+"""Main window — milestones 1–7: connect, stream, view both current paths,
 ranges, DUT power, the DUT's serial log with UART rules, marker inputs, the
-LTC4150 charge cross-check, and the calibration wizard."""
+LTC4150 charge cross-check, the calibration wizard, and recording to .h5
+files (opened in a RecordingWindow)."""
 
 from __future__ import annotations
 
@@ -8,10 +9,13 @@ import json
 import time
 
 import numpy as np
-from PySide6.QtCore import QSettings, Qt, QTimer
+import os
+
+from PySide6.QtCore import QSettings, QStandardPaths, Qt, QTimer
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QMainWindow, QMessageBox,
-    QPushButton, QSplitter, QToolBar, QVBoxLayout, QWidget,
+    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame, QGridLayout,
+    QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton, QSplitter, QToolBar,
+    QVBoxLayout, QWidget,
 )
 
 from ezpp import __version__
@@ -173,7 +177,8 @@ class MainWindow(QMainWindow):
 
         self.device_box = QComboBox()
         self.device_box.setMinimumWidth(260)
-        self.refresh_btn = QPushButton("Refresh")
+        self.refresh_btn = QPushButton("↻")
+        self.refresh_btn.setToolTip("Look for devices again")
         self.connect_btn = QPushButton("Connect")
         self.stream_btn = QPushButton("Start")
         self.stream_btn.setObjectName("primary")
@@ -187,9 +192,6 @@ class MainWindow(QMainWindow):
         self.zero_btn.setToolTip(
             "Remove the ACS724's offset: lines it up with the INA3221 if present,\n"
             "otherwise treats the last second as 0 A (DUT off).")
-        self.cal_btn = QPushButton("Calibrate…")
-        self.cal_btn.setToolTip("Calibration wizard: zero offsets and gains against a multimeter,\n"
-                                "saved in the device's EEPROM")
         self.range_box = QComboBox()
         self.range_box.setMinimumWidth(150)
         self.range_box.addItem("Range AUTO", "AUTO")
@@ -215,13 +217,30 @@ class MainWindow(QMainWindow):
         for w in (self.device_box, self.refresh_btn, self.connect_btn):
             tb.addWidget(w)
         tb.addSeparator()
-        for w in (self.stream_btn, self.rate_box, self.devsim_chk, self.zero_btn, self.cal_btn):
+        self.rec_btn = QPushButton("● Rec")
+        self.rec_btn.setObjectName("rec")
+        self.rec_btn.setToolTip("Record everything to an .h5 file (starts the stream if needed)")
+        for w in (self.stream_btn, self.rec_btn, self.rate_box, self.devsim_chk, self.zero_btn):
             tb.addWidget(w)
         tb.addSeparator()
         tb.addWidget(self.range_box)
         tb.addSeparator()
         tb.addWidget(self.dut_btn)
         tb.addWidget(self.cycle_btn)
+
+        mb = self.menuBar()
+        file_menu = mb.addMenu("&File")
+        self.open_action = file_menu.addAction("&Open recording…")
+        self.open_action.setShortcut("Ctrl+O")
+        self.rec_action = file_menu.addAction("&Record…")
+        self.rec_action.setShortcut("Ctrl+R")
+        file_menu.addSeparator()
+        file_menu.addAction("&Quit", self.close).setShortcut("Ctrl+Q")
+        dev_menu = mb.addMenu("&Device")
+        self.cal_action = dev_menu.addAction("&Calibrate…")
+        self.cal_action.setToolTip("Calibration wizard: zero offsets and gains against a "
+                                   "multimeter, saved in the device's EEPROM")
+        self.rules_action = dev_menu.addAction("UART &rules and markers…")
 
 
         self.refresh_btn.clicked.connect(self.refresh_devices)
@@ -230,7 +249,11 @@ class MainWindow(QMainWindow):
         self.rate_box.currentIndexChanged.connect(self._rate_changed)
         self.devsim_chk.toggled.connect(self._devsim_changed)
         self.zero_btn.clicked.connect(self._zero)
-        self.cal_btn.clicked.connect(self.open_calibration)
+        self.cal_action.triggered.connect(self.open_calibration)
+        self.rec_btn.clicked.connect(self.toggle_recording)
+        self.rec_action.triggered.connect(self.toggle_recording)
+        self.open_action.triggered.connect(self.open_recording_dialog)
+        self.rules_action.triggered.connect(self.edit_rules)
         self.range_box.currentIndexChanged.connect(self._range_changed)
         self.dut_btn.clicked.connect(self._toggle_dut)
         self.cycle_btn.clicked.connect(self._power_cycle)
@@ -482,6 +505,85 @@ class MainWindow(QMainWindow):
         self.settings.setValue("markers/names", json.dumps(dlg.marker_names()))
         self.settings.setValue("markers/mask", dlg.marker_mask())
 
+    # -------------------------------------------------------------- recording
+    def recordings_dir(self) -> str:
+        default = os.path.join(
+            QStandardPaths.writableLocation(QStandardPaths.DocumentsLocation) or os.path.expanduser("~"),
+            "EZPP")
+        return str(self.settings.value("recording/dir") or default)
+
+    def toggle_recording(self) -> None:
+        s = self.session
+        if not s:
+            return
+        if s.recorder:
+            s.stop_recording()
+            self._sync_controls()
+            return
+        dlg = RecordDialog(self.recordings_dir(), str(self.settings.value("recording/dut") or ""),
+                           self)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        self.start_recording(dlg.folder, dlg.dut.text().strip(), dlg.notes.text().strip())
+
+    def start_recording(self, folder: str, dut: str = "", notes: str = "") -> str | None:
+        s = self.session
+        if not s:
+            return None
+        self.settings.setValue("recording/dir", folder)
+        self.settings.setValue("recording/dut", dut)
+        safe = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in dut)[:40]
+        name = time.strftime("%Y-%m-%d_%H%M%S") + (f"_{safe}" if safe else "") + ".h5"
+        path = os.path.join(folder, name)
+        try:
+            s.start_recording(path, dut, notes, {"window_s": self.window_box.currentData()})
+        except (OSError, RuntimeError, CommandError, TimeoutError) as e:
+            QMessageBox.critical(self, "Could not record", str(e))
+            return None
+        self._last_recording = path
+        self._sync_controls()
+        return path
+
+    def open_recording_dialog(self) -> None:
+        start = getattr(self, "_last_recording", None) or self.recordings_dir()
+        path, _ = QFileDialog.getOpenFileName(self, "Open a recording", start,
+                                              "EZPP recordings (*.h5);;All files (*)")
+        if path:
+            self.open_recording(path)
+
+    def open_recording(self, path: str):
+        from ezpp.record.reader import NotARecording
+
+        from .viewer import RecordingWindow
+        rules = self.session.rules if self.session else None
+        try:
+            w = RecordingWindow(path, rules)
+        except (NotARecording, OSError, KeyError) as e:
+            QMessageBox.critical(self, "Could not open the recording", str(e))
+            return None
+        self._viewers = [v for v in getattr(self, "_viewers", []) if v.isVisible()] + [w]
+        w.show()
+        return w
+
+    def _show_recording(self, s: DeviceSession | None) -> None:
+        rec = s.recorder if s else None
+        if rec is None:
+            text, name = "● Rec", "rec"
+        else:
+            i = rec.info
+            text = f"■ {int(i.seconds) // 60}:{int(i.seconds) % 60:02d} · {i.bytes / 1e6:.1f} MB"
+            name = "recording"
+            if rec.error:
+                self._append_log(f"Recording error: {rec.error}")
+                s.stop_recording()
+                text, name = "● Rec", "rec"
+        if self.rec_btn.text() != text:
+            self.rec_btn.setText(text)
+        if self.rec_btn.objectName() != name:
+            self.rec_btn.setObjectName(name)
+            self.rec_btn.style().unpolish(self.rec_btn)
+            self.rec_btn.style().polish(self.rec_btn)
+
     # ------------------------------------------------------------ calibration
     def open_calibration(self) -> CalibrationWizard | None:
         if not self.session:
@@ -522,7 +624,7 @@ class MainWindow(QMainWindow):
             t_old = s.buffer.latest(LIVE_SPAN)[0]
             if len(t_old) and t < t_old[0]:
                 self._append_log(f"{t:.3f} s is older than the live buffer keeps "
-                                 "(recordings arrive in milestone 7)")
+                                 "(record with ● Rec to keep everything)")
 
     def go_live(self) -> None:
         self._view_end = None
@@ -582,7 +684,12 @@ class MainWindow(QMainWindow):
         is_sim_device = bool(s and s.descriptor.get("board") == "simulator")
         self.devsim_chk.setEnabled(connected and not streaming and not is_sim_device)
         self.zero_btn.setEnabled(streaming)
-        self.cal_btn.setEnabled(connected)
+        self.cal_action.setEnabled(connected and not (s and s.recorder))
+        self.rec_btn.setEnabled(connected)
+        self.rec_action.setEnabled(connected)
+        self.rec_action.setText("Stop &recording" if s and s.recorder else "&Record…")
+        self.rate_box.setEnabled(connected and not streaming)
+        self._show_recording(s)
         self._show_cal()
         self.range_box.setEnabled(bool(s and s.range))
         has_dut = bool(s and s.dut_on is not None)
@@ -659,6 +766,7 @@ class MainWindow(QMainWindow):
             self.st_dev.setText(
                 f"device drop {st.packets_dropped} · ovr {st.overruns} · "
                 f"buf {st.buf_fill_permille / 10:.0f}% · {st.temp_c:.0f} °C")
+        self._show_recording(s)
         if s.streaming != (self.stream_btn.text() == "Stop"):
             self._sync_controls()
 
@@ -697,3 +805,47 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event) -> None:
         self.disconnect_device()
         super().closeEvent(event)
+
+
+class RecordDialog(QDialog):
+    """DUT name, notes and folder for a new recording."""
+
+    def __init__(self, folder: str, dut: str, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Record")
+        self.folder = folder
+        lay = QVBoxLayout(self)
+        form = QFormLayout()
+        self.dut = QLineEdit(dut)
+        self.dut.setPlaceholderText("e.g. RAK4631 node 3")
+        self.notes = QLineEdit()
+        self.notes.setPlaceholderText("firmware, settings, battery…")
+        row = QHBoxLayout()
+        self.folder_label = QLabel(folder)
+        self.folder_label.setObjectName("hint")
+        browse = QPushButton("Change…")
+        browse.clicked.connect(self._browse)
+        row.addWidget(self.folder_label, 1)
+        row.addWidget(browse)
+        form.addRow("DUT", self.dut)
+        form.addRow("Notes", self.notes)
+        form.addRow("Folder", row)
+        lay.addLayout(form)
+        hint = QLabel("Everything is recorded raw (both current paths, events, the serial log), "
+                      "so it can be reprocessed later. Stop the stream or press the button "
+                      "again to finish.")
+        hint.setObjectName("hint")
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Ok).setText("Start recording")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        lay.addWidget(buttons)
+        self.resize(560, 220)
+
+    def _browse(self) -> None:
+        d = QFileDialog.getExistingDirectory(self, "Folder for recordings", self.folder)
+        if d:
+            self.folder = d
+            self.folder_label.setText(d)

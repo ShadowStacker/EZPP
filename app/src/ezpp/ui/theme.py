@@ -37,6 +37,15 @@ QFrame#card {{ background: {PANEL}; border: 1px solid {BORDER}; border-radius: 1
 QLabel#cardTitle {{ color: {MUTED}; font-size: 11px; font-weight: 600; letter-spacing: 1px; background: transparent; }}
 QLabel#cardSource {{ color: #5b6472; font-size: 10px; background: transparent; }}
 QLabel#cardValue {{ font-family: 'JetBrains Mono', Consolas, monospace; font-size: 22px; background: transparent; }}
+QMenuBar {{ background: {PANEL}; color: {MUTED}; padding: 2px 6px; }}
+QMenuBar::item:selected {{ background: #1d222a; color: {TEXT}; border-radius: 4px; }}
+QMenu {{ background: {PANEL}; border: 1px solid {BORDER}; padding: 4px; }}
+QMenu::item {{ padding: 6px 18px; border-radius: 4px; }}
+QMenu::item:selected {{ background: #2a313b; }}
+QMenu::item:disabled {{ color: #5b6472; }}
+QPushButton#rec {{ color: {RED}; }}
+QPushButton#recording {{ color: #0b0d10; background: {RED}; border: none; font-weight: 600;
+    font-family: 'JetBrains Mono', Consolas, monospace; }}
 QPushButton#live {{ color: {GREEN}; border-color: #2c5a40; font-weight: 600; }}
 QLabel#hint {{ color: #7d8796; font-size: 11px; background: transparent; }}
 QLabel#chargeCell {{ font-family: 'JetBrains Mono', Consolas, monospace; font-size: 12px; background: transparent; }}

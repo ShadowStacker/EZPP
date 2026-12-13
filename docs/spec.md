@@ -1,6 +1,6 @@
 # EZPP specification — protocol v1 and recording format v1
 
-Status: **draft 1** (milestones 1–6 implemented). This document is the contract
+Status: **draft 1** (milestones 1–7 implemented). This document is the contract
 between the firmware (`firmware/`) and the PC app (`app/`). Change it first,
 then the code. Any incompatible change bumps the protocol or format version.
 
@@ -439,32 +439,54 @@ resistor load is the reference):
    sensitivity.
 6. *Review* and `CAL:SAVE`. Steps that were skipped keep their values.
 
-## 6. Recording format (`.h5`, format v1)
+## 6. Recording format (`.h5`, format 1.0, M7)
 
-One HDF5 file per recording. Written by the app (milestone 7). Types below
-are numpy names (`int64` = 8-byte signed, `uint8` = 1-byte unsigned).
+One HDF5 file per recording, written by the app. Types are numpy names
+(`int64` = 8-byte signed, `uint8` = 1-byte unsigned), little-endian. Times
+(`*_ns`) are device time (§1); a viewer shows them relative to `t_start_ns`.
 
 ```
-/                 attrs: format="ezpp", format_version="1.0", app_version, created (ISO 8601)
-/meta             attrs: descriptor (JSON), calibration (JSON, the CAL:GET? layout), settings (JSON), dut_name, notes
-/acs/raw          uint16[N]          chunked (1 M samples), compressed
-/acs/segments     table: first_sample uint64, t0_ns int64, dt_ns uint32  — one row per unbroken run
+/                 attrs: format="ezpp", format_version="1.0", app_version, created (ISO 8601),
+                         t_start_ns, wall_time_start (Unix s), complete (bool); at the end also
+                         t_end_ns, duration_s, wall_time_end, packets_lost, ina_invalid
+/meta             attrs: descriptor (JSON, §4), calibration (JSON, the CAL:GET? layout, §5),
+                         settings (JSON: range, UART and marker setup, UART rules, …), dut_name, notes
+/acs/raw          uint16[N]   raw ADC counts; compressed, chunks of ~1 s (2^14 … 2^18 samples)
+/acs/segments     table: first_sample uint64, t0_ns int64, dt_ns uint32   one row per unbroken run
+/acs/supply       table: first_sample uint64, supply_raw uint16            when it changes; 0xFFFF = not measured
+/acs/offsets      table: t_ns int64, offset_A float64                      the app's Zero (ACS724), from t_ns on
 /ina/samples      table: t_ns int64, ch uint8, range uint8, flags uint8, cycle uint8, shunt int16, bus int16
-/events           table: t_ns int64, kind uint8, a uint8, b uint16, value int32
-/uart             table: t_ns int64, flags uint8, text (variable-length UTF-8)
-/captures         table: start_ns int64, end_ns int64, trigger_ns int64, description
+/events           table: t_ns int64, kind uint8, a uint8, b uint16, value int32          (EVENT, §2.3)
+/uart/lines       table: t_ns int64, flags uint8, offset uint64, length uint32           (UART_LINE)
+/uart/text        uint8[]     the lines' bytes, back to back; a line is text[offset : offset+length]
+/captures         table: start_ns int64, end_ns int64, trigger_ns int64, description S64 (M8; empty)
 /stats/1s         table: t_ns int64, mean, min, max, charge_C, energy_J, v_mean (float64)
-/overview/L1…L6   table: t0_ns int64, min float32, max float32, mean float32 — 10 kHz, 1 kHz, 100 Hz, 10 Hz, 1 Hz, 0.1 Hz
+/overview/acs/L1…L5    float32[n, 3]: min, max, mean amps per bin of 1 ms, 10 ms, 100 ms, 1 s, 10 s
+/overview/ina/L2…L5    the same for the joined INA3221 current (10 ms … 10 s)
+/overview/vdut/L2…L5   the same for the DUT voltage
 ```
 
-Rules:
-
-- **Raw data is always stored.** The fused trace is recomputed when viewed
-  (optional cache, off by default), so better settings apply to old files.
-- **Gaps are explicit:** a new `/acs/segments` row starts after any lost data.
-- **Compression:** LZ4-class via `hdf5plugin` (fallback: gzip level 1).
-- **Crash safety:** single-writer/multiple-reader mode, flushed every second.
-  Optional raw packet journal (`.bin`) that a recovery tool can rebuild.
+- **Raw data is always stored**, with the descriptor and calibration it was
+  taken with, so a viewer converts it again (§4, §5) and a recording can be
+  reprocessed with a better calibration. The ACS724 sample `i` of segment
+  `k` was taken at `t0_ns[k] + (i − first_sample[k]) · dt_ns[k]`.
+- **Gaps are explicit:** a new `/acs/segments` row starts after any lost data;
+  overview bins with no data are NaN.
+- **Overview levels** are dense: row `i` covers
+  `[t_start_ns + i·w, t_start_ns + (i+1)·w)` (attributes `bin_ns`,
+  `t_start_ns`). They hold amps as converted while recording (calibration and
+  Zero at the time), for fast zooming out; a viewer reads raw samples when a
+  screen pixel is narrower than 1 ms. `/stats/1s` uses the INA3221 when
+  present (else the ACS724); charge and energy treat a second's mean as
+  holding for the whole second.
+- **Crash safety:** single-writer / multiple-reader (SWMR) mode, flushed every
+  second, so the file can be read while it grows and survives a crash.
+  Compressed datasets (`/acs/raw`, `/ina/samples`) are written a whole chunk
+  at a time, so a crash loses at most the newest chunk (about 1–3 s); the
+  rest are uncompressed and written in place. `complete` stays false until
+  the file was closed properly.
+- **Compression:** LZ4 via `hdf5plugin` (gzip level 1 without it). About
+  100 kB/s at 100 kSPS, i.e. ~375 MB per hour.
 - Readers must ignore groups and attributes they do not know.
 
 ## 7. Versioning

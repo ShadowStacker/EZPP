@@ -80,19 +80,20 @@ class CurrentPlot(pg.PlotWidget):
             line.setVisible(False)
 
     def update_window(self, w: Window | None, seconds: float) -> None:
+        self.set_acs(w)
+        if w is not None:
+            self.setXRange(w.t_end - seconds, w.t_end, padding=0)
+
+    def set_acs(self, w: Window | None) -> None:
+        """The ACS724 envelope and mean, without moving the view."""
         if w is None:
             for item in (self._lo, self._hi, self._mean):
                 item.setData([], [])
             return
-        # Envelope can't draw through gaps (NaN); replace with the mean there.
-        lo = np.where(np.isfinite(w.vmin), w.vmin, np.nan)
-        hi = np.where(np.isfinite(w.vmax), w.vmax, np.nan)
-        lo_f = np.nan_to_num(lo, nan=0.0)
-        hi_f = np.nan_to_num(hi, nan=0.0)
-        self._lo.setData(w.t, lo_f)
-        self._hi.setData(w.t, hi_f)
+        # The envelope can't draw through gaps (NaN): draw 0 there.
+        self._lo.setData(w.t, np.nan_to_num(w.vmin, nan=0.0))
+        self._hi.setData(w.t, np.nan_to_num(w.vmax, nan=0.0))
         self._mean.setData(w.t, w.vmean)
-        self.setXRange(w.t_end - seconds, w.t_end, padding=0)
 
     def update_ina(self, w: Window | None) -> None:
         if w is None:
