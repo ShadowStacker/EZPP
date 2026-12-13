@@ -320,10 +320,71 @@ class BottomTabs(QTabWidget):
         self.app_log = QPlainTextEdit()
         self.app_log.setReadOnly(True)
         self.app_log.setMaximumBlockCount(500)
+        self.states = StatesPane()
         self.addTab(self.uart, "UART log")
         self.addTab(self.events, "Events")
+        self.addTab(self.states, "States")
         self.addTab(self.app_log, "App log")
 
     def append_app_log(self, text: str, wall_time: float | None = None) -> None:
         stamp = time.strftime("%H:%M:%S", time.localtime(wall_time or time.time()))
         self.app_log.appendPlainText(f"{stamp}  {text}")
+
+
+class StatesPane(QWidget):
+    """Time, current and charge per power state, for the span on screen."""
+
+    edit_requested = Signal()
+
+    def __init__(self) -> None:
+        super().__init__()
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 6, 0, 0)
+        lay.setSpacing(6)
+        bar = QHBoxLayout()
+        self.title = QLabel("")
+        self.title.setObjectName("hint")
+        self.edit_btn = QPushButton("Edit states…")
+        self.edit_btn.clicked.connect(self.edit_requested)
+        bar.addWidget(self.title, 1)
+        bar.addWidget(self.edit_btn)
+        lay.addLayout(bar)
+        from PySide6.QtWidgets import QTableWidget
+        self.table = QTableWidget(0, 7)
+        self.table.setHorizontalHeaderLabels(
+            ["State", "Time", "% of time", "Average", "Charge", "% of charge", "Count"])
+        self.table.verticalHeader().hide()
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.setSelectionMode(QAbstractItemView.NoSelection)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        lay.addWidget(self.table, 1)
+        hint = QLabel("States are tried top to bottom; a stretch shorter than a state's minimum "
+                      "duration falls through to the next. Computed from the fused trace.")
+        hint.setObjectName("hint")
+        lay.addWidget(hint)
+
+    def show_rows(self, rows, span_s: float) -> None:
+        from PySide6.QtWidgets import QTableWidgetItem
+
+        from .main_window import fmt_current
+
+        def fmt_t(s):
+            return f"{s * 1e3:.1f} ms" if s < 1 else f"{s:.2f} s"
+
+        def fmt_q(c):
+            mah = c / 3.6
+            return f"{mah * 1e3:.2f} µAh" if abs(mah) < 0.01 else f"{mah:.4g} mAh"
+
+        self.title.setText(f"STATES OVER THE {fmt_t(span_s).upper()} ON SCREEN")
+        self.table.setRowCount(len(rows))
+        for r, row in enumerate(rows):
+            vals = [row.name, fmt_t(row.seconds), f"{row.fraction * 100:.1f}%",
+                    fmt_current(row.mean_A) if row.count else "—", fmt_q(row.charge_C),
+                    f"{row.charge_fraction * 100:.1f}%", str(row.count)]
+            for c, v in enumerate(vals):
+                item = QTableWidgetItem(v)
+                if c == 0:
+                    item.setForeground(QColor(row.color))
+                else:
+                    item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                self.table.setItem(r, c, item)

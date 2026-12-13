@@ -193,3 +193,55 @@ def test_record_and_view(tmp_path):
     assert "overview" in view.span_label.text()
     view.close()
     win.close()
+
+
+def test_capture_modes_states_and_fusion_in_the_ui(tmp_path):
+    from PySide6.QtCore import QSettings
+
+    from ezpp.record.capture import CaptureConfig
+    from ezpp.ui import theme
+    from ezpp.ui.capture_dialog import CaptureDialog
+    from ezpp.ui.main_window import SIM_ENTRY, MainWindow
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    theme.apply(app)
+    win = MainWindow(QSettings(str(tmp_path / "ezpp.ini"), QSettings.IniFormat))
+    win.show()
+    assert win.connect_device(SIM_ENTRY)
+    s = win.session
+    # The setup dialog: presets fill it in, the summary follows
+    dlg = CaptureDialog(CaptureConfig(), str(tmp_path), "", ["tx-start", "fault"], True, win)
+    dlg.preset.setCurrentIndex(dlg.preset.findData("TX burst"))
+    assert dlg.config().then_rule == "tx-start" and dlg.start_btn.text() == "Arm trigger"
+    assert dlg.summary.text().startswith("Wait for I > 50 mA")
+    dlg.mode.setCurrentIndex(dlg.mode.findData("interval"))
+    assert dlg.int_box.isVisibleTo(dlg) and not dlg.trig_box.isVisibleTo(dlg)
+    dlg.close()
+    # Triggered: every rise above 5 mA (BLE spike at 0.48 s, wake-up at 0.80 s), two captures
+    cfg = CaptureConfig(mode="triggered", source="CURRENT", level_mA=5, hyst_mA=1, pre_s=0.1,
+                        post_s=0.25, holdoff_s=0.2, stop_captures=2)
+    path = win.start_recording(str(tmp_path / "recs"), "trig test", capture=cfg)
+    assert path and win.rec_btn.text().startswith("■ TRIG 0")
+    for _ in range(60):
+        wait(100)
+        if s.recorder is None:
+            break
+    assert s.recorder is None and "2 captures" in "".join(e.text for e in s.log)
+    assert any(e.kind == "Trigger" for e in s.events.snapshot())
+    wait(700)                                                  # states are classified twice a second
+    names = [win.tabs.states.table.item(r, 0).text()
+             for r in range(win.tabs.states.table.rowCount())]
+    assert "Sleep" in names and "BLE" in names
+    assert s.fused_buffer.latest(1.0)[1].size > 50_000
+    win.toggle_stream()
+    view = win.open_recording(path)
+    wait(200)
+    assert view.captures.rowCount() == 2
+    assert float(view.captures.item(0, 2).text()) == pytest.approx(0.476, abs=0.01)
+    view._capture_clicked(1, 0)
+    wait(100)
+    t0, t1 = view.view_range()
+    assert t1 - t0 < 0.5 and "raw samples" in view.span_label.text()
+    assert view.state_lane._bands.opts["x0"] is not None
+    view.close()
+    win.close()

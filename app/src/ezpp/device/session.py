@@ -10,6 +10,7 @@ from __future__ import annotations
 import bisect
 import collections
 import json
+import os
 import threading
 import time
 from dataclasses import dataclass
@@ -20,9 +21,11 @@ from ezpp import PROTO_VERSION
 from ezpp.core.acs import AcsConversion
 from ezpp.core.autorange import AutoRangeConfig
 from ezpp.core.calibration import Calibration, Probe
+from ezpp.core.fusion import FusionEngine
 from ezpp.core.ina import InaConversion
 from ezpp.core.livebuffer import LiveBuffer
 from ezpp.core.uartlog import DEFAULT_PRESET, RuleSet, UartEntry, clean, split_level
+from ezpp.record.capture import CaptureConfig, CaptureController
 from ezpp.record.writer import Recorder, RecordingInfo
 from ezpp.protocol import (
     RANGE_NAMES, AcsBlock, ErrorMsg, Event, EventKind, FaultCode, Hello, InaBlock, PacketType,
@@ -113,6 +116,8 @@ class DeviceSession:
         self.decoder = StreamDecoder()
         self.conv = AcsConversion()
         self.buffer = LiveBuffer(1_000_000)          # ACS724, amps
+        self.fused_buffer = LiveBuffer(1_000_000)    # both paths fused (core/fusion.py)
+        self.fusion: FusionEngine | None = None
         self.ina = InaConversion()
         self.ina_buffer = LiveBuffer(INA_LIVE_POINTS)  # joined INA3221 current, amps
         self.vdut_buffer = LiveBuffer(INA_LIVE_POINTS)  # DUT voltage, volts
@@ -156,6 +161,11 @@ class DeviceSession:
         self._probe: Probe | None = None
         # Milestone 7: the recording being written, if any
         self.recorder: Recorder | None = None
+        # Milestone 8: device triggers and the capture running, if any
+        self.trigger_conf: dict | None = None
+        self.triggers: collections.deque[tuple[float, int, int]] = collections.deque(maxlen=HISTORY)
+        self.capture: CaptureController | None = None
+        self._rec_lock = threading.Lock()
         self.last_recording: RecordingInfo | None = None
         self._rec_lost0 = 0
         self._last_acs_ns = 0
@@ -240,6 +250,8 @@ class DeviceSession:
         self.dut_fault_mA = int(fault.split(",")[1]) if fault and fault.startswith("1,") else None
         limit = ask("DUT:LIMIT?")
         self.dut_limit_mA = int(limit) if limit and limit.isdigit() else None
+        conf = ask("TRIG:CONF?")
+        self.trigger_conf = json.loads(conf) if conf else None
         uart = ask("UART?")
         if uart:
             on, baud = uart.split(",")[:2]
@@ -248,7 +260,10 @@ class DeviceSession:
         self.marker_mask = int(mask) if mask and mask.isdigit() else 0
 
     def start_stream(self) -> None:
-        for b in (self.buffer, self.ina_buffer, self.vdut_buffer):
+        if self.fusion:
+            self.fusion.reset()
+        self.triggers.clear()
+        for b in (self.buffer, self.fused_buffer, self.ina_buffer, self.vdut_buffer):
             b.clear()
         self.decoder.reset_sequence()
         self._t_origin_ns = None
@@ -284,38 +299,76 @@ class DeviceSession:
 
     # -------------------------------------------------------------- recording
     def start_recording(self, path: str, dut_name: str = "", notes: str = "",
-                        settings: dict | None = None) -> Recorder:
-        """Record everything that arrives from now on to `path` (.h5); starts
-        the stream if needed. Stopping the stream ends the recording."""
+                        settings: dict | None = None,
+                        capture: CaptureConfig | None = None) -> Recorder:
+        """Record to `path` (.h5) from now on, in a capture mode (default:
+        continuous); starts the stream if needed. Stopping the stream, or a
+        stop condition, ends the recording."""
         if self.recorder:
             raise RuntimeError("already recording")
+        cfg = capture or CaptureConfig()
         info = {"idn": self.idn, "range_auto": self.range_auto, "range": self.range,
                 "uart_baud": self.uart_baud, "uart_on": self.uart_on,
                 "marker_mask": self.marker_mask, "marker_names": self.marker_names,
                 "rules": json.loads(self.rules.to_json()), "dut_limit_mA": self.dut_limit_mA,
-                **(settings or {})}
+                "capture": cfg.to_dict(), **(settings or {})}
         rec = Recorder(path, self.descriptor, self.calibration.to_dict(), info, dut_name, notes,
-                       acs_offset_A=self.conv.offset_A)
+                       acs_offset_A=self.conv.offset_A,
+                       raw="windows" if cfg.gated else "all",
+                       fine_overview=cfg.mode != "rundown", decide_delay_s=cfg.decide_delay_s)
+        if cfg.device_trigger:
+            for line in cfg.trigger_commands():
+                self.command(line)
+            self.trigger_conf = json.loads(self.command("TRIG:CONF?"))
         rec.start()
         self._rec_lost0 = self.decoder.stats.lost_packets
+        q0 = self._charge_now()
+        self.capture = CaptureController(cfg, rec, os.path.dirname(os.path.abspath(path)),
+                                         charge_C=lambda: self._charge_now() - q0)
         self.recorder = rec
         if not self.streaming:
             self.start_stream()
-        self._log(f"Recording to {path}")
+        self._log(f"Recording to {path} ({cfg.mode})")
         return rec
 
+    def _charge_now(self) -> float:
+        return self.ina_charge_C if self.ina_present else self.acs_charge_C
+
+    def _capture_tick(self) -> None:
+        """Reader thread: a stop condition ends the recording."""
+        cap = self.capture
+        if cap is not None and cap.finished and self.recorder is not None:
+            self._log(f"Capture stopped: {cap.state.stopped}")
+            self.stop_recording()
+
     def stop_recording(self) -> RecordingInfo | None:
-        rec, self.recorder = self.recorder, None
-        if rec is None:
-            return None
+        """Finish the file; `recorder` stays set until it is closed, so a
+        viewer opened after this returns finds it complete."""
+        with self._rec_lock:
+            rec, cap = self.recorder, self.capture
+            self.capture = None
+            if rec is None:
+                return None
+            info = self._finish_recording(rec, cap)
+            self.recorder = None
+        return info
+
+    def _finish_recording(self, rec: Recorder, cap) -> RecordingInfo:
+        if cap is not None and cap.cfg.device_trigger:
+            try:
+                self.command("TRIG:DISARM")
+            except (CommandError, TimeoutError):
+                pass
         st = self.decoder.stats
+        why = (cap.state.stopped if cap is not None else "") or "stopped"
         info = rec.stop({"packets_lost": st.lost_packets - self._rec_lost0,
-                         "ina_invalid": self.ina_invalid})
+                         "ina_invalid": self.ina_invalid, "stop_reason": why})
         self.last_recording = info
         if rec.error:
             self._log(f"Recording stopped by an error: {rec.error}")
         else:
-            self._log(f"Recording saved: {info.path} ({info.seconds:.1f} s, "
+            caps = f", {info.captures} captures" if cap is not None and cap.cfg.gated else ""
+            self._log(f"Recording saved: {info.path} ({info.seconds:.1f} s{caps}, "
                       f"{info.bytes / 1e6:.1f} MB)")
         return info
 
@@ -516,6 +569,11 @@ class DeviceSession:
             if probe is not None:
                 probe.feed_acs(obj.samples, obj.supply_raw, t0)
             self.buffer.append_block(t0, obj.dt_ns * 1e-9, amps)
+            if self.fusion is None:            # no INA3221: the ACS724 is the trace
+                self.fused_buffer.append_block(t0, obj.dt_ns * 1e-9, amps)
+            else:
+                self.fusion.feed_acs(t0, obj.dt_ns * 1e-9, amps)
+                self._take_fused()
             if self.streaming:
                 self.acs_charge_C += float(np.nansum(amps)) * obj.dt_ns * 1e-9
                 self._acs_cum.append((t0 + len(amps) * obj.dt_ns * 1e-9, self.acs_charge_C))
@@ -527,6 +585,9 @@ class DeviceSession:
             rec = self.recorder
             if rec is not None:
                 rec.add_acs(obj, amps)
+                if self.capture is not None:
+                    self.capture.on_time(self._last_acs_ns)
+                    self._capture_tick()
         elif isinstance(obj, InaBlock):
             probe = self._probe
             if probe is not None:
@@ -535,10 +596,15 @@ class DeviceSession:
             rec = self.recorder
             if rec is not None:
                 rec.add_ina(obj, j)
+                if self.capture is not None and len(j):
+                    self.capture.on_vdut(j.t_ns, j.vdut)
             if len(j):
                 t = self._seconds(j.t_ns)
                 gap = 2.5 * self.ina.cycle_s
                 self.ina_buffer.append_points(t, j.amps, gap)
+                if self.fusion is not None:
+                    self.fusion.feed_ina(t, j.amps)
+                    self._take_fused()
                 self._integrate_ina(j.amps, t)
                 bad = ~np.isfinite(j.amps)
                 if bad.any():
@@ -580,6 +646,8 @@ class DeviceSession:
                 self._log(f"Range {old} → {self.range}")
         elif obj.kind == EventKind.DUT_POWER:
             self.dut_on = bool(obj.a)
+            if self.capture is not None:
+                self.capture.on_dut_power(bool(obj.a), obj.t_ns)
             self.marks.append(Mark(t, obj.kind, obj.a, obj.value))
             self._log(f"DUT power {'on' if obj.a else 'off'}")
             self._event_entry(t, "Power", "DUT on" if obj.a else "DUT off")
@@ -615,8 +683,27 @@ class DeviceSession:
             sim = " (simulated)" if obj.b else ""
             self._event_entry(t, "LTC4150", f"tick {obj.value} ({what}){sim}: "
                                             f"{obj.value * per / 3.6:.4f} mAh")
+        elif obj.kind == EventKind.TRIGGER:
+            src = ("?", "current", "marker", "external input", "forced")[obj.a] if obj.a < 5 else "?"
+            self.triggers.append((t, int(obj.a), int(obj.value)))
+            conf = self.trigger_conf or {}
+            if obj.a == 1 and conf.get("cond") in ("LONGER", "SHORTER"):
+                detail = f"pulse {obj.value / 1e3:.3f} ms"
+            elif obj.a == 1:
+                detail = f"{obj.value / 1e3:.2f} mA"
+            elif conf.get("cond") in ("LONGER", "SHORTER"):
+                detail = f"pulse {obj.value / 1e3:.3f} ms"
+            else:
+                detail = ""
+            self._event_entry(t, "Trigger", f"#{obj.b} {src} {detail}".rstrip())
+            if self.capture is not None:
+                self.capture.on_device_trigger(obj.t_ns)
         else:
             self._log(f"Event {obj.kind} a={obj.a} b={obj.b} value={obj.value}")
+
+    def _take_fused(self) -> None:
+        for t0, dt, f in self.fusion.take():
+            self.fused_buffer.append_block(t0, dt, f)
 
     def _event_entry(self, t: float | None, kind: str, text: str) -> None:
         if t is None:
@@ -633,6 +720,8 @@ class DeviceSession:
             message += " …"
         self.uart.append(UartEntry(t, obj.t_ns, level, text, obj.flags, hits, message))
         for h in hits:
+            if self.capture is not None:
+                self.capture.on_rule(h.rule, obj.t_ns)
             self.rule_hits.append((t, h.rule, h.detail))
             self._event_entry(t, "Rule", f"{h.rule}: {h.detail}")
 
@@ -680,7 +769,10 @@ class DeviceSession:
             cap = int(min(MAX_LIVE_SAMPLES, max(100_000, rate * LIVE_SECONDS)))
             if cap != self.buffer.capacity:
                 self.buffer = LiveBuffer(cap)
+                self.fused_buffer = LiveBuffer(cap)
         self.calibration.apply(self.ina, self.conv)
+        self.fusion = FusionEngine(self.ina.window_s / 2, self.ina.cycle_s) if self.ina.present \
+            else None
 
     def _sensor(self, sensor_id: str) -> dict | None:
         for s in self.descriptor.get("sensors", []):

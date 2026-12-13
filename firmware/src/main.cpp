@@ -2,7 +2,7 @@
 // Milestones 1–5: command port, binary data stream, ACS724 fast path,
 // INA3221 precise path, range switching with auto-ranging, DUT power switch,
 // LTC4150 coulomb counter, marker inputs, DUT serial-log capture,
-// calibration in EEPROM.
+// calibration in EEPROM, device triggers.
 // Protocol: docs/spec.md
 
 #include <Arduino.h>
@@ -20,6 +20,7 @@
 #include "sim_activity.h"
 #include "stream.h"
 #include "timebase.h"
+#include "triggers.h"
 
 void setup() {
   timebase::begin();
@@ -30,6 +31,7 @@ void setup() {
   range::begin();
   ina::begin();  // no INA3221 fitted is fine: the ACS path still works
   cal::begin();
+  trigger::begin();
   ltc::begin();
   markers::begin();
   dut_uart::begin();
@@ -43,6 +45,7 @@ void loop() {
   simact::service();
   stream::poll();
   dut::service();
+  trigger::service();
   const int noisy = markers::service();
   if (noisy >= 0) {
     char msg[96];

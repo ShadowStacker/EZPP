@@ -20,6 +20,8 @@
 #include "range.h"
 #include "ranging.h"
 #include "stream.h"
+#include "trigger.h"
+#include "triggers.h"
 
 namespace commands {
 namespace {
@@ -336,8 +338,81 @@ void handle(char* line) {
   } else if (keyword_is(k, "UART:LAST?")) {
     const char* last = dut_uart::last_line();
     *last ? ok(last) : ok();
-  } else if (keyword_is(k, "TRIG") || keyword_is(k, "TRIG?")) {
-    err(105, "not implemented yet");
+  } else if (keyword_is(k, "TRIG:SRC")) {
+    trigger::Settings& t = trigger::settings();
+    uint32_t m = 0;
+    if (!need_args(c, 1)) return;
+    if (keyword_is(c.args[0], "OFF")) t.source = ezpp::kTrigOff;
+    else if (keyword_is(c.args[0], "CURRENT")) t.source = ezpp::kTrigCurrent;
+    else if (keyword_is(c.args[0], "EXT")) t.source = ezpp::kTrigExt;
+    else if (keyword_is(c.args[0], "MARKER")) {
+      if (c.argc < 2 || !ezpp::parse_u32(c.args[1], &m) || m > 3)
+        return err(102, "MARKER needs an input 0..3");
+      t.source = ezpp::kTrigMarker;
+      t.marker = static_cast<uint8_t>(m);
+    } else {
+      return err(102, "expected OFF, CURRENT, MARKER <0..3> or EXT");
+    }
+    trigger::apply();
+    ok();
+  } else if (keyword_is(k, "TRIG:COND")) {
+    uint8_t cond;
+    if (!need_args(c, 1)) return;
+    if (!ezpp::parse_trig_cond(c.args[0], &cond)) return err(102, "expected RISE, FALL, LONGER or SHORTER");
+    trigger::settings().cond = cond;
+    trigger::apply();
+    ok();
+  } else if (keyword_is(k, "TRIG:LEVEL") || keyword_is(k, "TRIG:HYST")) {
+    float v;
+    if (!need_args(c, 1)) return;
+    const bool level = keyword_is(k, "TRIG:LEVEL");
+    if (!ezpp::parse_float(c.args[0], &v) || (level ? (v < -3000 || v > 3000) : (v < 0 || v > 1000)))
+      return err(102, level ? "level must be -3000..3000 mA" : "hysteresis must be 0..1000 mA");
+    (level ? trigger::settings().level_A : trigger::settings().hyst_A) = v * 1e-3f;
+    trigger::apply();
+    ok();
+  } else if (keyword_is(k, "TRIG:TIME") || keyword_is(k, "TRIG:HOLDOFF")) {
+    uint32_t v;
+    if (!need_args(c, 1)) return;
+    const bool time = keyword_is(k, "TRIG:TIME");
+    if (!ezpp::parse_u32(c.args[0], &v) || (time ? (v < 1 || v > 60000000) : v > 3600000))
+      return err(102, time ? "time must be 1..60000000 us" : "hold-off must be 0..3600000 ms");
+    (time ? trigger::settings().time_us : trigger::settings().holdoff_ms) = v;
+    trigger::apply();
+    ok();
+  } else if (keyword_is(k, "TRIG:MODE")) {
+    if (!need_args(c, 1)) return;
+    if (keyword_is(c.args[0], "NORMAL")) trigger::settings().mode = ezpp::kTrigNormal;
+    else if (keyword_is(c.args[0], "SINGLE")) trigger::settings().mode = ezpp::kTrigSingle;
+    else return err(102, "expected NORMAL or SINGLE");
+    trigger::apply();
+    ok();
+  } else if (keyword_is(k, "TRIG:ARM")) {
+    trigger::arm(true);
+    ok();
+  } else if (keyword_is(k, "TRIG:DISARM")) {
+    trigger::arm(false);
+    ok();
+  } else if (keyword_is(k, "TRIG:FORCE")) {
+    if (!stream::active()) return err(103, "only while streaming");
+    trigger::force();
+    ok();
+  } else if (keyword_is(k, "TRIG?")) {
+    snprintf(buf, sizeof buf, "%d,%lu", trigger::armed() ? 1 : 0,
+             static_cast<unsigned long>(trigger::count()));
+    ok(buf);
+  } else if (keyword_is(k, "TRIG:CONF?")) {
+    const trigger::Settings& t = trigger::settings();
+    snprintf(buf, sizeof buf,
+             "{\"source\":\"%s\",\"marker\":%u,\"cond\":\"%s\",\"level_mA\":%g,"
+             "\"hyst_mA\":%g,\"time_us\":%lu,\"holdoff_ms\":%lu,\"mode\":\"%s\","
+             "\"armed\":%s,\"count\":%lu}",
+             ezpp::trig_source_name(t.source), t.marker, ezpp::trig_cond_name(t.cond),
+             static_cast<double>(t.level_A * 1e3f), static_cast<double>(t.hyst_A * 1e3f),
+             static_cast<unsigned long>(t.time_us), static_cast<unsigned long>(t.holdoff_ms),
+             t.mode == ezpp::kTrigSingle ? "SINGLE" : "NORMAL", trigger::armed() ? "true" : "false",
+             static_cast<unsigned long>(trigger::count()));
+    ok(buf);
   } else {
     err(101, "unknown command");
   }

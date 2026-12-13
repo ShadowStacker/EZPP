@@ -54,6 +54,7 @@ class InaConversion:
     present: bool = False
     cycle_s: float = 2.184e-3
     vbus_gain: float = 1.0       # calibration of the DUT voltage
+    window_s: float = 588e-6     # one channel's conversion window (what one reading spans)
 
     @classmethod
     def from_descriptor(cls, sensor: dict) -> "InaConversion":
@@ -69,6 +70,7 @@ class InaConversion:
             vdut_ch=int(sensor.get("vdut_ch", 3)),
             present=bool(sensor.get("present", False)),
             cycle_s=float(sensor.get("cycle_us", 2184)) * 1e-6,
+            window_s=float(sensor.get("window_us", 588)) * 1e-6,
         )
 
     # ------------------------------------------------------------ tables

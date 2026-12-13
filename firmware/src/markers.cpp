@@ -6,6 +6,7 @@
 #include "events.h"
 #include "protocol.h"
 #include "timebase.h"
+#include "triggers.h"
 
 namespace markers {
 namespace {
@@ -30,6 +31,7 @@ void push_edge(uint8_t i, uint8_t lvl, int64_t t) {
   g_edges[i] = g_edges[i] + 1;
   g_window[i] = g_window[i] + 1;
   events::push(ezpp::kEvMarker, i, lvl, static_cast<int32_t>(g_edges[i]), t);
+  trigger::on_digital(ezpp::kTrigMarker, i, lvl, t);
 }
 
 // A level report: same event, edge count unchanged.

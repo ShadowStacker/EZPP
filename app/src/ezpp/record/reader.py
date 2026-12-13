@@ -9,12 +9,18 @@ A file that is still being written (or was cut off by a crash) opens too.
 
 from __future__ import annotations
 
+import importlib
 import json
 import math
 from dataclasses import dataclass
 
 import h5py
 import numpy as np
+
+try:   # registers the LZ4 filter the raw data is compressed with
+    importlib.import_module("hdf5plugin")
+except ImportError:  # pragma: no cover
+    pass
 
 from ezpp.core.acs import AcsConversion
 from ezpp.core.calibration import Calibration
@@ -82,7 +88,7 @@ class Recording:
             raise NotARecording(f"{self.path}: format {a.get('format_version')} is not supported "
                                 f"by this app (it reads {F.FORMAT_VERSION})")
         self.t_start_ns = int(a["t_start_ns"])
-        self.complete = bool(a.get("complete", False))
+        self.complete = bool(a.get("complete", False)) or self._ended()
         self.created = str(a.get("created", ""))
         self.app_version = str(a.get("app_version", ""))
         m = self.f["meta"].attrs
@@ -100,6 +106,17 @@ class Recording:
         self.refresh()
 
     # ------------------------------------------------------------- basics
+    def _ended(self) -> bool:
+        return "end" in self.f and self.f["end"].shape[0] > 0
+
+    def end_info(self) -> dict:
+        """The closing row (/end): stop reason, captures, … ({} if not closed)."""
+        if not self._ended():
+            return {}
+        r = self.f["end"][0]
+        return {k: (r[k].decode("utf-8", "replace") if k == "stop_reason" else r[k].item())
+                for k in r.dtype.names}
+
     def _sensor(self, sid: str) -> dict | None:
         return next((s for s in self.descriptor.get("sensors", []) if s.get("id") == sid), None)
 
@@ -136,11 +153,22 @@ class Recording:
 
     @property
     def duration_s(self) -> float:
-        if not len(self._segments):
-            return 0.0
-        seg = self._segments[-1]
-        n = self.acs_samples - int(seg["first_sample"])
-        return float(self.seconds(int(seg["t0_ns"]) + n * int(seg["dt_ns"])))
+        """To the newest data: raw samples, or the 100 ms overview (with
+        capture modes, raw samples exist only inside the captures)."""
+        raw_end = 0.0
+        if len(self._segments) and self.acs_samples:
+            seg = self._segments[-1]
+            n = self.acs_samples - int(seg["first_sample"])
+            raw_end = float(self.seconds(int(seg["t0_ns"]) + n * int(seg["dt_ns"])))
+        ov_end = self.f["overview/acs/L3"].shape[0] * F.LEVEL_NS[2] * 1e-9
+        return max(raw_end, ov_end)
+
+    def captures(self) -> list[tuple[float, float, float, str]]:
+        """(start, end, trigger) in seconds and the description of each capture."""
+        c = self.f["captures"][:]
+        return [(float(self.seconds(r["start_ns"])), float(self.seconds(r["end_ns"])),
+                 float(self.seconds(r["trigger_ns"])), r["description"].decode("utf-8", "replace"))
+                for r in c]
 
     # ------------------------------------------------------------ ACS724
     def acs_raw(self, t0: float, t1: float) -> tuple[np.ndarray, np.ndarray]:
@@ -224,7 +252,7 @@ class Recording:
         levels = F.ACS_LEVELS if source == "acs" else F.INA_LEVELS
         best = None
         for lv in levels:
-            if F.LEVEL_NS[lv - 1] <= per_bin_ns:
+            if F.LEVEL_NS[lv - 1] <= per_bin_ns and self.f[f"overview/{source}/L{lv}"].shape[0]:
                 best = lv
         return best
 
@@ -240,26 +268,36 @@ class Recording:
         sel = (t_rows >= t0) & (t_rows <= t1)
         return _reduce(t_rows[sel], rows[sel], t0, t1, bins)
 
+    def _finest(self, source: str) -> int | None:
+        levels = F.ACS_LEVELS if source == "acs" else F.INA_LEVELS
+        return next((lv for lv in levels if self.f[f"overview/{source}/L{lv}"].shape[0]), None)
+
     def acs_window(self, t0: float, t1: float, bins: int) -> Window | None:
         lv = self._level_for("acs", t0, t1, bins)
         if lv is not None:
             return self._overview("acs", lv, t0, t1, bins)
         t, v = self.acs_raw(t0, t1)
+        if not len(t):        # no raw samples here (outside the captures): the finest overview
+            lv = self._finest("acs")
+            return self._overview("acs", lv, t0, t1, bins) if lv else None
         return _reduce(t, np.column_stack([v, v, v]), t0, t1, bins)
 
     def ina_window(self, t0: float, t1: float, bins: int) -> Window | None:
-        lv = self._level_for("ina", t0, t1, bins)
-        if lv is not None:
-            return self._overview("ina", lv, t0, t1, bins)
-        t, a, _ = self.ina_joined(t0, t1)
-        return _reduce(t, np.column_stack([a, a, a]), t0, t1, bins)
+        return self._ina_like("ina", t0, t1, bins)
 
     def vdut_window(self, t0: float, t1: float, bins: int) -> Window | None:
+        return self._ina_like("vdut", t0, t1, bins)
+
+    def _ina_like(self, source: str, t0: float, t1: float, bins: int) -> Window | None:
         lv = self._level_for("ina", t0, t1, bins)
         if lv is not None:
-            return self._overview("vdut", lv, t0, t1, bins)
-        t, _, v = self.ina_joined(t0, t1)
-        return _reduce(t, np.column_stack([v, v, v]), t0, t1, bins)
+            return self._overview(source, lv, t0, t1, bins)
+        t, a, v = self.ina_joined(t0, t1)
+        if not len(t):
+            lv = self._finest("ina")
+            return self._overview(source, lv, t0, t1, bins) if lv else None
+        x = a if source == "ina" else v
+        return _reduce(t, np.column_stack([x, x, x]), t0, t1, bins)
 
     def stats(self, t0: float, t1: float) -> WindowStats:
         """Mean, extremes, charge and energy over [t0, t1]."""

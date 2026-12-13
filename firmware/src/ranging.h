@@ -16,7 +16,7 @@
 
 namespace ranging {
 void reset();                                    // at stream start
-void on_acs_sample(uint16_t raw);                // ADC interrupt
+void on_acs_sample(uint16_t raw, uint64_t idx);  // ADC interrupt
 void on_ina_cycle(const ezpp::InaRecord* recs, size_t n, int64_t t_ready);  // main loop
 void refresh_limits();                           // after DUT:LIMIT changes
 float acs_zero_counts();

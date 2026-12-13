@@ -37,7 +37,7 @@ void adc_isr() {
     v = ezpp::sim_acs_raw_for(amps, &g_sim_rng);
     if (ltc::sim_add(amps, g_dt_s)) ltc::sim_tick(g_start_ns + timebase::ticks_to_ns(idx, g_rate));
   }
-  ranging::on_acs_sample(v);  // fast up-ranging and overcurrent cut-off
+  ranging::on_acs_sample(v, idx);  // fast up-ranging, overcurrent cut-off, triggers
 
   AcsBlock* b = g_cur;
   if (!b) {

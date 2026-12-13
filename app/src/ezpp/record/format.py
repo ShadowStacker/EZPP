@@ -39,6 +39,12 @@ EVENT = np.dtype([("t_ns", "<i8"), ("kind", "u1"), ("a", "u1"), ("b", "<u2"), ("
 UART_LINE = np.dtype([("t_ns", "<i8"), ("flags", "u1"), ("offset", "<u8"), ("length", "<u4")])
 CAPTURE = np.dtype([("start_ns", "<i8"), ("end_ns", "<i8"), ("trigger_ns", "<i8"),
                     ("description", "S64")])
+# One row, appended when the recording is closed properly (a table, not
+# attributes: attributes cannot change in SWMR mode, and reopening the file to
+# write them fails while a viewer has it open).
+END = np.dtype([("t_end_ns", "<i8"), ("duration_s", "<f8"), ("wall_time_end", "<f8"),
+                ("packets_lost", "<i8"), ("ina_invalid", "<i8"), ("captures", "<i8"),
+                ("stop_reason", "S64")])
 STATS = np.dtype([("t_ns", "<i8"), ("mean", "<f8"), ("min", "<f8"), ("max", "<f8"),
                   ("charge_C", "<f8"), ("energy_J", "<f8"), ("v_mean", "<f8")])
 

@@ -262,3 +262,51 @@ class EventLanes(pg.PlotWidget):
             item.setData([], [])
         for lab in self._labels:
             lab.setVisible(False)
+
+
+class StateLane(pg.PlotWidget):
+    """Power states (core/states.py) as coloured bands with their names."""
+
+    def __init__(self) -> None:
+        super().__init__(background=theme.BG)
+        self.setFixedHeight(26)
+        pi = self.getPlotItem()
+        pi.setMenuEnabled(False)
+        pi.hideButtons()
+        pi.hideAxis("bottom")
+        left = pi.getAxis("left")
+        left.setWidth(AXIS_WIDTH)
+        left.setTicks([[(0.5, "State")]])
+        left.setPen(pg.mkPen(theme.BORDER))
+        left.setTextPen(pg.mkPen(theme.MUTED))
+        self.setMouseEnabled(x=False, y=False)
+        self.setYRange(0, 1, padding=0)
+        pi.setContentsMargins(0, 0, 0, 0)
+        self._bands = pg.BarGraphItem(x0=[], x1=[], y0=[], y1=[], brush=pg.mkBrush(None),
+                                      pen=pg.mkPen(None))
+        self.addItem(self._bands)
+        self._labels: list[pg.TextItem] = []
+
+    def _label(self, i: int) -> pg.TextItem:
+        while len(self._labels) <= i:
+            t = pg.TextItem(color=theme.BG, anchor=(0, 0.5))
+            self.addItem(t)
+            self._labels.append(t)
+        return self._labels[i]
+
+    def update_states(self, segs: list[tuple[float, float, int]], defs, t0: float, t1: float) -> None:
+        segs = [(max(a, t0), min(b, t1), k) for a, b, k in segs if b > t0 and a < t1 and k >= 0]
+        n = len(segs)
+        self._bands.setOpts(x0=[s[0] for s in segs], x1=[s[1] for s in segs], y0=[0.1] * n,
+                            y1=[0.9] * n,
+                            brushes=[_brush(defs[s[2]].color, 170) for s in segs] or None)
+        px = self.width() / max(t1 - t0, 1e-9)
+        wide = [(a, defs[k].name) for a, b, k in segs if (b - a) * px > 8 + 7 * len(defs[k].name)][:40]
+        for i, (a, name) in enumerate(wide):
+            lab = self._label(i)
+            lab.setText(name)
+            lab.setPos(a + 3 / px, 0.5)
+            lab.setVisible(True)
+        for lab in self._labels[len(wide):]:
+            lab.setVisible(False)
+        self.setXRange(t0, t1, padding=0)

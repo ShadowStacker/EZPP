@@ -62,6 +62,7 @@ size_t descriptor_json(char* out, size_t cap) {
       "\"hold_ms\":%g},\"dut_power\":{\"limit_mA\":%lu},"
       "\"markers\":{\"pins\":[%u,%u,%u,%u],\"enabled\":%u},"
       "\"uart\":{\"rx_pin\":%u,\"on\":%s,\"baud\":%lu,\"max_line\":%u},"
+      "\"trigger\":{\"out_pin\":%u,\"in_pin\":%u,\"sources\":[\"CURRENT\",\"MARKER\",\"EXT\"]},"
       "\"sim\":%s}",
       ezpp::kProtoVersion, EZPP_FW_VERSION, board(), serial_number(),
       static_cast<unsigned long>(rate), g_settings.acs_avg,
@@ -78,7 +79,8 @@ size_t descriptor_json(char* out, size_t cap) {
       static_cast<unsigned long>(dut::limit_mA()), cfg::kPinMarker[0], cfg::kPinMarker[1],
       cfg::kPinMarker[2], cfg::kPinMarker[3], markers::enabled(), cfg::kPinDutRx,
       dut_uart::on() ? "true" : "false", static_cast<unsigned long>(dut_uart::baud()),
-      static_cast<unsigned>(ezpp::kUartMaxLine), g_settings.sim ? "true" : "false");
+      static_cast<unsigned>(ezpp::kUartMaxLine), cfg::kPinTrigOut, cfg::kPinTrigIn,
+      g_settings.sim ? "true" : "false");
   return n < 0 ? 0 : (static_cast<size_t>(n) < cap ? static_cast<size_t>(n) : cap - 1);
 }
 

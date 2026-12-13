@@ -14,6 +14,7 @@
 #include "protocol.h"
 #include "sim_activity.h"
 #include "timebase.h"
+#include "triggers.h"
 #include "uartlog.h"
 
 namespace stream {
@@ -146,6 +147,7 @@ bool start() {
   if (!acs::start(s.acs_rate_hz, s.acs_avg, s.sim)) return false;
   ina::start(s.sim, acs::start_ns());
   if (s.sim) simact::start(acs::start_ns());
+  trigger::start(acs::start_ns(), acs::actual_rate_hz());
   g_active = true;
   send_event(kEvStream, 1, 0, 0, timebase::now_ns());
   markers::reset();  // reports the level of each enabled marker input
@@ -158,6 +160,7 @@ void stop() {
   acs::stop();
   ina::stop();
   simact::stop();
+  trigger::stop();
   ltc::set_sim(false);
   markers::set_sim(false);
   dut_uart::set_sim(false);

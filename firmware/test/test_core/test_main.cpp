@@ -11,6 +11,7 @@
 #include "protocol.h"
 #include "ringbuf.h"
 #include "simwave.h"
+#include "trigger.h"
 #include "uartlog.h"
 
 using namespace ezpp;
@@ -446,6 +447,76 @@ static void test_calibration_json_and_floats() {
   TEST_ASSERT_FALSE(parse_float("", &f));
 }
 
+static void test_trigger_rise_hysteresis_holdoff() {
+  TriggerDetector d;
+  d.configure(kTrigRise, 0.050f, 0.005f, 0, 100, kTrigNormal);
+  d.arm();
+  const float v[] = {0.060f, 0.0f, 0.051f, 0.047f, 0.052f, 0.040f, 0.060f, 0.0f, 0.06f};
+  // already high at the start: no edge; then rise at t=2; 0.047 is inside the
+  // hysteresis, so 0.052 at t=4 is no new edge; 0.040 resets; t=6 is inside
+  // the 100-unit hold-off; t=208 fires again.
+  const int64_t t[] = {0, 1, 2, 3, 4, 5, 6, 7, 208};
+  int fires = 0;
+  int64_t when[4];
+  for (int i = 0; i < 9; ++i) {
+    TrigFire f = d.feed(v[i], t[i]);
+    if (f.fired) when[fires++] = f.t;
+  }
+  TEST_ASSERT_EQUAL(2, fires);
+  TEST_ASSERT_EQUAL_INT64(2, when[0]);
+  TEST_ASSERT_EQUAL_INT64(208, when[1]);
+  TEST_ASSERT_EQUAL_UINT32(2, d.count());
+}
+
+static void test_trigger_fall_single_and_disarmed() {
+  TriggerDetector d;
+  d.configure(kTrigFall, 3.0f, 0.05f, 0, 0, kTrigSingle);
+  TEST_ASSERT_FALSE(d.feed(3.3f, 0).fired);
+  TEST_ASSERT_FALSE(d.feed(2.9f, 1).fired);  // not armed
+  d.arm();
+  TEST_ASSERT_FALSE(d.feed(3.2f, 2).fired);
+  TrigFire f = d.feed(2.95f, 3);
+  TEST_ASSERT_TRUE(f.fired);
+  TEST_ASSERT_EQUAL_INT64(3, f.t);
+  TEST_ASSERT_FALSE(d.armed());              // SINGLE: disarmed after one
+  d.feed(3.3f, 4);
+  TEST_ASSERT_FALSE(d.feed(2.0f, 5).fired);
+}
+
+static void test_trigger_pulse_width() {
+  TriggerDetector longer, shorter;
+  longer.configure(kTrigLonger, 0.5f, 0.0f, 10, 0, kTrigNormal);
+  shorter.configure(kTrigShorter, 0.5f, 0.0f, 10, 0, kTrigNormal);
+  longer.arm();
+  shorter.arm();
+  // pulses (digital 0/1): 5 units wide at t=100, 20 units wide at t=200
+  const int64_t t[] = {0, 100, 105, 200, 220};
+  const float v[] = {0, 1, 0, 1, 0};
+  int nl = 0, ns = 0;
+  TrigFire fl, fs;
+  for (int i = 0; i < 5; ++i) {
+    TrigFire a = longer.feed(v[i], t[i]);
+    TrigFire b = shorter.feed(v[i], t[i]);
+    if (i == 3) {  // between values: the long pulse is recognised by poll()
+      TrigFire p = longer.poll(212);
+      if (p.fired) { ++nl; fl = p; }
+      shorter.poll(212);
+    }
+    if (a.fired) { ++nl; fl = a; }
+    if (b.fired) { ++ns; fs = b; }
+  }
+  TEST_ASSERT_EQUAL(1, nl);
+  TEST_ASSERT_EQUAL_INT64(200, fl.t);   // the pulse's start
+  TEST_ASSERT_EQUAL_INT64(10, fl.width);
+  TEST_ASSERT_EQUAL(1, ns);
+  TEST_ASSERT_EQUAL_INT64(100, fs.t);
+  TEST_ASSERT_EQUAL_INT64(5, fs.width);
+  uint8_t c = 9;
+  TEST_ASSERT_TRUE(parse_trig_cond("longer", &c));
+  TEST_ASSERT_EQUAL_UINT8(kTrigLonger, c);
+  TEST_ASSERT_EQUAL_STRING("SHORTER", trig_cond_name(kTrigShorter));
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_crc_check_value);
@@ -473,5 +544,8 @@ int main(int, char**) {
   RUN_TEST(test_sim_activity);
   RUN_TEST(test_calibration_round_trip);
   RUN_TEST(test_calibration_json_and_floats);
+  RUN_TEST(test_trigger_rise_hysteresis_holdoff);
+  RUN_TEST(test_trigger_fall_single_and_disarmed);
+  RUN_TEST(test_trigger_pulse_width);
   return UNITY_END();
 }
