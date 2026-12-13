@@ -62,6 +62,7 @@ class RecordingInfo:
     events: int = 0
     uart_lines: int = 0
     segments: int = 0
+    captures: int = 0
 
 
 def _table(g: h5py.Group, name: str, dtype, cols: int | None = None, comp: dict | None = None):
@@ -84,7 +85,12 @@ def _append(ds, arr) -> None:
 class Recorder:
     def __init__(self, path: str, descriptor: dict, calibration: dict | None = None,
                  settings: dict | None = None, dut_name: str = "", notes: str = "",
-                 acs_offset_A: float = 0.0) -> None:
+                 acs_offset_A: float = 0.0, raw: str = "all", fine_overview: bool = True,
+                 decide_delay_s: float = 0.0) -> None:
+        """raw: "all", or "windows" to keep raw samples only inside capture
+        windows (add_window); fine_overview: write the 1 ms / 10 ms overview
+        levels (off for multi-day run-downs); decide_delay_s: how long raw data
+        waits for a window that may still open around it (the pre-trigger)."""
         self.path = str(path)
         self._meta = {
             "descriptor": json.dumps(descriptor), "calibration": json.dumps(calibration or {}),
@@ -97,6 +103,12 @@ class Recorder:
         self._thread = threading.Thread(target=self._run, name="ezpp-recorder", daemon=True)
         self._stop = threading.Event()
         self._offset0 = acs_offset_A
+        self._gated = raw == "windows"
+        self._fine = fine_overview
+        self._delay_ns = int(decide_delay_s * 1e9)
+        self._pending_raw: list = []          # raw items waiting for a decision
+        self._windows: list[tuple[int, int]] = []
+        self._newest_ns = 0
         self.info = RecordingInfo(self.path)
         self.error: str | None = None
         self.t_start_ns: int | None = None
@@ -111,18 +123,35 @@ class Recorder:
         self._thread.start()
 
     def add_acs(self, block: AcsBlock, amps: np.ndarray) -> None:
+        if self._stop.is_set():   # stopping: nothing more goes in
+            return
         self._q.put(("acs", block, np.asarray(amps, dtype=np.float32)))
 
     def add_ina(self, block: InaBlock, joined) -> None:
+        if self._stop.is_set():   # stopping: nothing more goes in
+            return
         self._q.put(("ina", block, joined))
 
     def add_event(self, ev: Event) -> None:
+        if self._stop.is_set():   # stopping: nothing more goes in
+            return
         self._q.put(("event", ev))
 
     def add_uart(self, line: UartLine, raw: bytes | None = None) -> None:
+        if self._stop.is_set():   # stopping: nothing more goes in
+            return
         self._q.put(("uart", line, raw))
 
+    def add_window(self, start_ns: int, end_ns: int, trigger_ns: int, description: str) -> None:
+        """Keep raw samples in [start_ns, end_ns] (with raw="windows") and list
+        the capture in /captures."""
+        if self._stop.is_set():   # stopping: nothing more goes in
+            return
+        self._q.put(("window", int(start_ns), int(end_ns), int(trigger_ns), description))
+
     def set_acs_offset(self, t_ns: int, offset_A: float) -> None:
+        if self._stop.is_set():   # stopping: nothing more goes in
+            return
         self._q.put(("offset", int(t_ns), float(offset_A)))
 
     def stop(self, totals: dict | None = None) -> RecordingInfo:
@@ -187,6 +216,7 @@ class Recorder:
         uart.create_dataset("text", shape=(0,), maxshape=(None,), dtype="u1", chunks=(4096,))
         _table(f, "captures", F.CAPTURE)
         _table(f.create_group("stats"), "1s", F.STATS)
+        f.create_dataset("end", shape=(0,), maxshape=(1,), dtype=F.END, chunks=(1,))
         self._raw = ChunkWriter(raw)
         self._ina_w = ChunkWriter(ina)
         self._ina_count = 0
@@ -206,6 +236,7 @@ class Recorder:
         self._ov_v = {lv: Overview(self.t_start_ns, F.LEVEL_NS[lv - 1]) for lv in F.INA_LEVELS}
         self._stats = Stats1s(self.t_start_ns)
         self._seg_next_t: int | None = None
+        self._last_acs_end: int | None = None
         self._seg_dt: int | None = None
         self._supply: int | None = None
         self._samples = 0
@@ -220,27 +251,24 @@ class Recorder:
                 return items          # nothing to anchor the file on yet
             self._open(min(first))
         f = self._f
-        acs_t, acs_a, raws, segs, sups = [], [], [], [], []
-        ina_rec, ina_t, ina_a, ina_v = [], [], [], []
+        acs_t, acs_a = [], []
+        ina_t, ina_a, ina_v = [], [], []
         events, lines, offsets, texts = [], [], [], []
+        captures = []
         for it in items:
             kind = it[0]
             if kind == "acs":
                 b, amps = it[1], it[2]
                 n = len(b.samples)
-                if (self._seg_next_t is None or b.dt_ns != self._seg_dt
-                        or abs(b.t0_ns - self._seg_next_t) > b.dt_ns // 2):
-                    segs.append((self._samples, b.t0_ns, b.dt_ns))
-                sup = 0xFFFF if b.supply_raw is None else b.supply_raw
-                if sup != self._supply:
-                    sups.append((self._samples, sup))
-                    self._supply = sup
-                self._seg_next_t = b.t0_ns + n * b.dt_ns
-                self._seg_dt = b.dt_ns
-                raws.append(b.samples)
                 acs_t.append(b.t0_ns + np.arange(n, dtype=np.int64) * b.dt_ns)
                 acs_a.append(amps)
-                self._samples += n
+                self._pending_raw.append(("acs", b, b.t0_ns, b.t0_ns + n * b.dt_ns))
+                self._newest_ns = max(self._newest_ns, b.t0_ns + n * b.dt_ns)
+                self._last_acs_end = b.t0_ns + n * b.dt_ns
+            elif kind == "window":
+                _, start, end, trig, desc = it
+                self._windows.append((start, end))
+                captures.append((start, end, trig, desc.encode("utf-8")[:64]))
             elif kind == "ina":
                 b, j = it[1], it[2]
                 r = b.records
@@ -248,7 +276,9 @@ class Recorder:
                 rec["t_ns"] = b.times_ns()
                 for name in ("ch", "range", "flags", "cycle", "shunt", "bus"):
                     rec[name] = r[name]
-                ina_rec.append(rec)
+                if len(rec):
+                    self._pending_raw.append(("ina", rec, int(rec["t_ns"].min()),
+                                              int(rec["t_ns"].max())))
                 if len(j):
                     ina_t.append(j.t_ns)
                     ina_a.append(j.amps)
@@ -265,28 +295,27 @@ class Recorder:
             elif kind == "offset":
                 offsets.append((it[1], it[2]))
 
-        if raws:
-            self._raw.add(np.concatenate(raws))
-            _append(f["acs/segments"], np.array(segs, dtype=F.SEGMENT))
-            _append(f["acs/supply"], np.array(sups, dtype=F.SUPPLY))
+        _append(f["captures"], np.array(captures, dtype=F.CAPTURE))
+        self.info.captures += len(captures)
+        self._store_raw(final=False)
+        if acs_t:
             t = np.concatenate(acs_t)
             a = np.concatenate(acs_a)
             for lv, ov in self._ov_acs.items():
-                _append(f[f"overview/acs/L{lv}"], ov.add(t, a))
+                if self._fine or lv > 2:
+                    _append(f[f"overview/acs/L{lv}"], ov.add(t, a))
             if not self._ina_present:
                 _append(f["stats/1s"], np.array(self._stats.add(t, a), dtype=F.STATS))
-        if ina_rec:
-            recs = np.concatenate(ina_rec)
-            self._ina_w.add(recs)
-            self._ina_count += len(recs)
         if ina_t:
             t, a, v = np.concatenate(ina_t), np.concatenate(ina_a), np.concatenate(ina_v)
             order = np.argsort(t, kind="stable")
             t, a, v = t[order], a[order], v[order]
             for lv, ov in self._ov_ina.items():
-                _append(f[f"overview/ina/L{lv}"], ov.add(t, a))
+                if self._fine or lv > 2:
+                    _append(f[f"overview/ina/L{lv}"], ov.add(t, a))
             for lv, ov in self._ov_v.items():
-                _append(f[f"overview/vdut/L{lv}"], ov.add(t, v))
+                if self._fine or lv > 2:
+                    _append(f[f"overview/vdut/L{lv}"], ov.add(t, v))
             if self._ina_present:
                 _append(f["stats/1s"], np.array(self._stats.add(t, a, v), dtype=F.STATS))
         _append(f["events"], np.array(events, dtype=F.EVENT))
@@ -302,32 +331,83 @@ class Recorder:
         i.events = f["events"].shape[0]
         i.uart_lines = f["uart/lines"].shape[0]
         i.segments = f["acs/segments"].shape[0]
-        if self._seg_next_t is not None:
-            i.seconds = (self._seg_next_t - self.t_start_ns) * 1e-9
+        if self._last_acs_end is not None:
+            i.seconds = (self._last_acs_end - self.t_start_ns) * 1e-9
         i.bytes = os.path.getsize(self.path)
         return []
+
+    def _store_raw(self, final: bool) -> None:
+        """Write (or, gated, drop) the raw items that can be decided: those a
+        window opening later could no longer reach."""
+        f = self._f
+        limit = self._newest_ns - (self._delay_ns if self._gated else 0)
+        keep, raws, segs, sups, recs = [], [], [], [], []
+        for item in self._pending_raw:
+            kind, obj, t0, t1 = item
+            if not final and t1 > limit:
+                keep.append(item)
+                continue
+            if self._gated and not any(s <= t1 and t0 <= e for s, e in self._windows):
+                continue                       # outside every capture: dropped
+            if kind == "acs":
+                b = obj
+                n = len(b.samples)
+                if (self._seg_next_t is None or b.dt_ns != self._seg_dt
+                        or abs(b.t0_ns - self._seg_next_t) > b.dt_ns // 2):
+                    segs.append((self._samples, b.t0_ns, b.dt_ns))
+                sup = 0xFFFF if b.supply_raw is None else b.supply_raw
+                if sup != self._supply:
+                    sups.append((self._samples, sup))
+                    self._supply = sup
+                self._seg_next_t = b.t0_ns + n * b.dt_ns
+                self._seg_dt = b.dt_ns
+                raws.append(b.samples)
+                self._samples += n
+            else:
+                recs.append(obj)
+        self._pending_raw = keep
+        if raws:
+            self._raw.add(np.concatenate(raws))
+        _append(f["acs/segments"], np.array(segs, dtype=F.SEGMENT))
+        _append(f["acs/supply"], np.array(sups, dtype=F.SUPPLY))
+        if recs:
+            r = np.concatenate(recs)
+            self._ina_w.add(r)
+            self._ina_count += len(r)
+        # Windows that ended long ago no longer matter
+        self._windows = [(s, e) for s, e in self._windows if e >= limit - self._delay_ns] \
+            if not final else self._windows
 
     def _close(self) -> None:
         f = self._f
         if f is None:
             return
+        self._store_raw(final=True)
         self._raw.close()
         self._ina_w.close()
-        for lv, ov in self._ov_acs.items():
-            _append(f[f"overview/acs/L{lv}"], ov.flush())
-        for lv, ov in self._ov_ina.items():
-            _append(f[f"overview/ina/L{lv}"], ov.flush())
-        for lv, ov in self._ov_v.items():
-            _append(f[f"overview/vdut/L{lv}"], ov.flush())
+        for name, ovs in (("acs", self._ov_acs), ("ina", self._ov_ina), ("vdut", self._ov_v)):
+            for lv, ov in ovs.items():
+                if self._fine or lv > 2:
+                    _append(f[f"overview/{name}/L{lv}"], ov.flush())
         _append(f["stats/1s"], np.array(self._stats.flush(), dtype=F.STATS))
+        tot = getattr(self, "_totals", {})
+        end = dict(t_end_ns=self._last_acs_end or self.t_start_ns, duration_s=self.info.seconds,
+                   wall_time_end=time.time())
+        _append(f["end"], np.array([(end["t_end_ns"], end["duration_s"], end["wall_time_end"],
+                                     int(tot.get("packets_lost", 0)), int(tot.get("ina_invalid", 0)),
+                                     self.info.captures,
+                                     str(tot.get("stop_reason", "")).encode("utf-8")[:64])],
+                                   dtype=F.END))
         f.flush()
         f.close()
         self._f = None
-        # Attributes cannot change in SWMR mode: reopen normally to finish.
-        with h5py.File(self.path, "r+") as g:
-            g.attrs.update(complete=True, duration_s=self.info.seconds,
-                           t_end_ns=self._seg_next_t or self.t_start_ns,
-                           wall_time_end=time.time())
-            for k, v in getattr(self, "_totals", {}).items():
-                g.attrs[k] = v
+        # The same as root attributes, for convenience; not possible while
+        # another program (or a viewer) has the file open, and not needed.
+        try:
+            with h5py.File(self.path, "r+") as g:
+                g.attrs.update(complete=True, **end)
+                for k, v in tot.items():
+                    g.attrs[k] = v
+        except OSError:
+            pass
         self.info.bytes = os.path.getsize(self.path)

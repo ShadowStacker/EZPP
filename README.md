@@ -4,7 +4,7 @@ A low-cost current and power profiler for battery-powered devices (built for
 nRF52 and ESP32 LoRa mesh nodes), made from inexpensive modules around a
 **Teensy 4.0**, with a Windows app for control, live view and analysis.
 
-> **Status: milestones 1–7.** The firmware streams the ACS724 fast path and
+> **Status: milestones 1–8.** The firmware streams the ACS724 fast path and
 > the INA3221 precise path over USB, switches ranges by itself (auto-ranging)
 > or on command, controls the DUT's power with an overcurrent cut-off,
 > time-stamps what the DUT does (its serial log, four marker inputs, the
@@ -12,9 +12,10 @@ nRF52 and ESP32 LoRa mesh nodes), made from inexpensive modules around a
 > shows both traces live, joins the three shunt ranges into one accurate
 > trace, lines the DUT's log up with the current (UART rules turn log lines
 > into events), cross-checks the charge three ways, has a calibration wizard,
-> and records everything to `.h5` files that reopen with fast zoom from hours
-> down to single samples. Triggers, fusion, export and the rest are next (see
-> [Roadmap](#roadmap)).
+> records to `.h5` files that reopen with fast zoom from hours down to single
+> samples, fuses both current paths into one trace, names power states, and
+> captures around device triggers like an oscilloscope. Export, Compare and
+> the Windows build are next (see [Roadmap](#roadmap)).
 
 ## Repository layout
 
@@ -116,6 +117,12 @@ LTC4150 VIO ── Teensy 3.3V        LTC4150 GND ── Teensy GND
   everything else, so over a long run it checks the INA3221 and ACS724
   totals. Leave its INT/CLR jumper closed so INT pulses by itself.
 
+### Trigger in and out
+
+Teensy **pin 8** gives a 100 µs high pulse on every device trigger (to start
+an oscilloscope or another logger); **pin 9** is an external trigger input
+(3.3 V logic, pulled down). See [`docs/spec.md` §3.3](docs/spec.md#33-triggers-m8).
+
 The remaining pins are reserved for later milestones; see
 [`firmware/src/config.h`](firmware/src/config.h).
 
@@ -135,7 +142,7 @@ binary data stream. You can talk to the command port with any serial terminal
 (e.g. `pio device monitor`):
 
 ```
-*IDN?            → OK EZPP,teensy40,13024871,0.5.0
+*IDN?            → OK EZPP,teensy40,13024871,0.6.0
 INA?             → OK 1,0,0          (1 = INA3221 found)
 INA:READ?        → OK 1.240,0.880,0.000,4.976,4.968,4.960
                    (shunt mV on CH1–CH3, then bus volts: handy for checking wiring)
@@ -147,6 +154,9 @@ SIM:LOAD 50      → OK      (adds 50 mA to the test signal: watch it range up)
 UART:BAUD 115200 → OK
 UART ON          → OK      (capture the DUT's serial log)
 UART:LAST?       → OK DEBUG | 00:00:19 19 [RadioIf] Started Tx (id=0x3f2a9c11 len=48)
+TRIG:SRC CURRENT → OK      (device trigger: current rises above 50 mA …)
+TRIG:LEVEL 50    → OK
+TRIG:ARM         → OK      (… pulses pin 8 and sends an EVENT TRIGGER)
 MARK:EN 3        → OK      (use marker inputs M0 and M1)
 LTC?             → OK 2,2,0
 CAL:GET?         → OK {"version":1,"source":"eeprom",...}   (the calibration, see the wizard below)
@@ -219,13 +229,39 @@ ezpp --sim                    # start straight away with the built-in simulator
   stream to finish. About 375 MB per hour at 100 kSPS. The file is flushed
   every second and can be opened while it is still growing; a crash loses at
   most the last second or two. Format: [`docs/spec.md` §6](docs/spec.md#6-recording-format-h5-format-10-m7).
+- **Capture modes** (the ● Rec dialog): *Continuous*; *Triggered*, like an
+  oscilloscope: a window (e.g. 200 ms before to 2 s after) around each
+  trigger, which is a device trigger (current rises above / falls below a
+  level, stays above for longer than, a pulse shorter than; a marker input;
+  the external input), a UART rule or the DUT being switched on, optionally
+  "and then within 500 ms: UART rule tx-start", with hold-off and single /
+  normal re-arm; *Interval* (e.g. 10 s every 15 min); *Battery run-down*
+  (1-second statistics until the DUT voltage falls below a cut-off, for days).
+  Stop conditions: duration, captures, charge used, V_DUT, a UART rule, free
+  disk. Presets: TX burst, Boot sequence, Brown-out hunt, Overnight sleep
+  audit, Battery run-down. Between captures only the raw samples are
+  dropped; statistics, events and the log are kept, so charge totals have
+  no gaps.
+- **Fused trace** (amber): both current paths in one. The ACS724 (fast,
+  every spike, but ~3 mA of noise and an offset that drifts) is shifted onto
+  the INA3221 (accurate to µA, but slow), and where the current is steady the
+  INA3221's value is used. Click the legend to show the INA3221 (blue) or the
+  raw ACS724 (purple) on their own. Zoomed far out in a recording, the band
+  is each bin's ACS724 range moved onto the INA3221 mean.
+- **Power states** (*Analysis › Power states…*): current bands such as TX
+  ≥ 50 mA, RX 5–50 mA, Sleep < 100 µA, optionally tied to a marker input or
+  to the time between two UART rules, with a minimum duration. The state lane
+  and the **States** tab show time, average current and charge per state for
+  the span on screen, live and in recordings.
 - **File › Open recording…** opens a recording in its own window: wheel to
   zoom, drag to pan, *Fit all*. Zoomed out it reads a pre-computed overview,
   zoomed in the raw samples, so an hour-long file stays instant. Cards show
   the visible span's average, minimum, peak, charge, energy and voltage; the
   lanes, UART log and Events work as in the live view (click a line to
   centre it). UART rules are re-run with your current rules, so improving
-  them improves old recordings too.
+  them improves old recordings too. The *Captures* tab lists the captures
+  (click to zoom to one); *Discharge* plots the DUT voltage against the
+  charge used (for run-downs).
 - **Zero:** removes the ACS724's offset. With an INA3221 it lines the ACS724
   up with the INA3221, so the device under test can stay on; without one,
   switch the device off first. Use it for the ACS724's drift; the wizard
@@ -244,5 +280,5 @@ Run the tests with `pytest app`.
 | 5 | LTC4150, markers, DUT serial-log capture | Events, serial-log pane, rules | ✅ |
 | 6 | Calibration in EEPROM | Calibration wizard | ✅ |
 | 7 | | `.h5` recording, reopening, fast zoom | ✅ |
-| 8 | Triggers on the device | Fusion, states, capture modes | |
+| 8 | Triggers on the device | Fusion, states, capture modes | ✅ |
 | 9 | | Export, Compare, Windows `.exe` | |

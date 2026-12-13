@@ -1,7 +1,8 @@
-"""Main window — milestones 1–7: connect, stream, view both current paths,
-ranges, DUT power, the DUT's serial log with UART rules, marker inputs, the
-LTC4150 charge cross-check, the calibration wizard, and recording to .h5
-files (opened in a RecordingWindow)."""
+"""Main window — milestones 1–8: connect, stream, view both current paths
+fused into one trace, ranges, DUT power, the DUT's serial log with UART
+rules, marker inputs, the LTC4150 charge cross-check, the calibration wizard,
+recording to .h5 files in four capture modes (opened in a RecordingWindow),
+and power states."""
 
 from __future__ import annotations
 
@@ -13,9 +14,8 @@ import os
 
 from PySide6.QtCore import QSettings, QStandardPaths, Qt, QTimer
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame, QGridLayout,
-    QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton, QSplitter, QToolBar,
-    QVBoxLayout, QWidget,
+    QCheckBox, QComboBox, QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel,
+    QMainWindow, QMessageBox, QPushButton, QSplitter, QToolBar, QVBoxLayout, QWidget,
 )
 
 from ezpp import __version__
@@ -26,8 +26,13 @@ from ezpp.core.uartlog import RuleSet
 from ezpp.protocol import RANGE_NAMES
 
 from . import theme
+from ezpp.core import states as st_core
+from ezpp.record.capture import CaptureConfig
+
 from .cal_wizard import CalibrationWizard
-from .lane import EventLanes, RangeLane
+from .capture_dialog import CaptureDialog
+from .lane import EventLanes, RangeLane, StateLane
+from .states_dialog import StatesDialog
 from .logpane import BottomTabs
 from .plot import CurrentPlot
 from .rules_dialog import RulesDialog
@@ -241,6 +246,8 @@ class MainWindow(QMainWindow):
         self.cal_action.setToolTip("Calibration wizard: zero offsets and gains against a "
                                    "multimeter, saved in the device's EEPROM")
         self.rules_action = dev_menu.addAction("UART &rules and markers…")
+        an_menu = mb.addMenu("&Analysis")
+        self.states_action = an_menu.addAction("Power &states…")
 
 
         self.refresh_btn.clicked.connect(self.refresh_devices)
@@ -254,6 +261,7 @@ class MainWindow(QMainWindow):
         self.rec_action.triggered.connect(self.toggle_recording)
         self.open_action.triggered.connect(self.open_recording_dialog)
         self.rules_action.triggered.connect(self.edit_rules)
+        self.states_action.triggered.connect(self.edit_states)
         self.range_box.currentIndexChanged.connect(self._range_changed)
         self.dut_btn.clicked.connect(self._toggle_dut)
         self.cycle_btn.clicked.connect(self._power_cycle)
@@ -282,8 +290,10 @@ class MainWindow(QMainWindow):
         self.plot = CurrentPlot()
         self.lane = RangeLane()
         self.lanes = EventLanes()
+        self.state_lane = StateLane()
         pl.addWidget(self.plot)
         pl.addWidget(self.lane)
+        pl.addWidget(self.state_lane)
         pl.addWidget(self.lanes)
 
         cards = QHBoxLayout()
@@ -322,6 +332,7 @@ class MainWindow(QMainWindow):
         u.rules_requested.connect(self.edit_rules)
         u.jump.connect(self.jump_to)
         self.tabs.events.jump.connect(self.jump_to)
+        self.tabs.states.edit_requested.connect(self.edit_states)
 
         sb = self.statusBar()
         self.st_conn = QLabel("Not connected")
@@ -520,13 +531,23 @@ class MainWindow(QMainWindow):
             s.stop_recording()
             self._sync_controls()
             return
-        dlg = RecordDialog(self.recordings_dir(), str(self.settings.value("recording/dut") or ""),
-                           self)
+        dlg = CaptureDialog(self.saved_capture(), self.recordings_dir(),
+                            str(self.settings.value("recording/dut") or ""),
+                            [r.name for r in s.rules.rules], s.ina_present, self)
         if dlg.exec() != QDialog.Accepted:
             return
-        self.start_recording(dlg.folder, dlg.dut.text().strip(), dlg.notes.text().strip())
+        cfg = dlg.config()
+        self.settings.setValue("capture/config", json.dumps(cfg.to_dict()))
+        self.start_recording(dlg.folder, dlg.dut.text().strip(), dlg.notes.text().strip(), cfg)
 
-    def start_recording(self, folder: str, dut: str = "", notes: str = "") -> str | None:
+    def saved_capture(self) -> CaptureConfig:
+        try:
+            return CaptureConfig.from_dict(json.loads(str(self.settings.value("capture/config"))))
+        except (TypeError, ValueError):
+            return CaptureConfig()
+
+    def start_recording(self, folder: str, dut: str = "", notes: str = "",
+                        capture: CaptureConfig | None = None) -> str | None:
         s = self.session
         if not s:
             return None
@@ -536,7 +557,9 @@ class MainWindow(QMainWindow):
         name = time.strftime("%Y-%m-%d_%H%M%S") + (f"_{safe}" if safe else "") + ".h5"
         path = os.path.join(folder, name)
         try:
-            s.start_recording(path, dut, notes, {"window_s": self.window_box.currentData()})
+            s.start_recording(path, dut, notes, {"window_s": self.window_box.currentData(),
+                                                 "states": json.loads(st_core.states_to_json(
+                                                     self.state_defs))}, capture)
         except (OSError, RuntimeError, CommandError, TimeoutError) as e:
             QMessageBox.critical(self, "Could not record", str(e))
             return None
@@ -557,7 +580,7 @@ class MainWindow(QMainWindow):
         from .viewer import RecordingWindow
         rules = self.session.rules if self.session else None
         try:
-            w = RecordingWindow(path, rules)
+            w = RecordingWindow(path, rules, state_defs=self.state_defs)
         except (NotARecording, OSError, KeyError) as e:
             QMessageBox.critical(self, "Could not open the recording", str(e))
             return None
@@ -571,7 +594,12 @@ class MainWindow(QMainWindow):
             text, name = "● Rec", "rec"
         else:
             i = rec.info
-            text = f"■ {int(i.seconds) // 60}:{int(i.seconds) % 60:02d} · {i.bytes / 1e6:.1f} MB"
+            cap = s.capture
+            tag = {"triggered": "TRIG", "interval": "INT", "rundown": "RUN"}.get(
+                cap.cfg.mode if cap else "", "")
+            n = f" {cap.state.captures}" if tag and tag != "RUN" else ""
+            text = (f"■ {tag + n + ' · ' if tag else ''}{int(i.seconds) // 60}:"
+                    f"{int(i.seconds) % 60:02d} · {i.bytes / 1e6:.1f} MB")
             name = "recording"
             if rec.error:
                 self._append_log(f"Recording error: {rec.error}")
@@ -583,6 +611,55 @@ class MainWindow(QMainWindow):
             self.rec_btn.setObjectName(name)
             self.rec_btn.style().unpolish(self.rec_btn)
             self.rec_btn.style().polish(self.rec_btn)
+
+    # ---------------------------------------------------------- power states
+    @property
+    def state_defs(self) -> list:
+        if not hasattr(self, "_state_defs"):
+            try:
+                self._state_defs = st_core.states_from_json(str(self.settings.value("states/defs")))
+            except (TypeError, ValueError, KeyError):
+                self._state_defs = list(st_core.DEFAULT_STATES)
+        return self._state_defs
+
+    def edit_states(self) -> StatesDialog:
+        s = self.session
+        rules = [r.name for r in s.rules.rules] if s else []
+        names = s.marker_names if s else [f"M{i}" for i in range(4)]
+        dlg = StatesDialog(self.state_defs, rules, names, self)
+        dlg.accepted.connect(lambda: self._states_saved(dlg))
+        dlg.open()
+        return dlg
+
+    def _states_saved(self, dlg: StatesDialog) -> None:
+        self._state_defs = dlg.states()
+        self.settings.setValue("states/defs", st_core.states_to_json(self._state_defs))
+        self._states_at = 0.0
+
+    def _update_states(self, s: DeviceSession, t0: float, t1: float, end) -> None:
+        """Classify the span on screen, twice a second (1 ms bins of the fused trace)."""
+        now = time.monotonic()
+        if now - getattr(self, "_states_at", 0.0) < 0.5:
+            return
+        self._states_at = now
+        span = t1 - t0
+        bins = int(min(max(span / 1e-3, 200), 30_000))
+        w = s.fused_buffer.window(span, bins, end)
+        defs = self.state_defs
+        if w is None or not len(w.t):
+            self.state_lane.update_states([], defs, t0, t1)
+            return
+        dt = span / bins
+        state = st_core.classify(w.t, w.vmean, dt, defs, s.marker_history, list(s.rule_hits))
+        self.state_lane.update_states(st_core.segments(w.t, state, dt), defs, t0, t1)
+        self.tabs.states.show_rows(st_core.summarize(w.vmean, state, dt, defs), span)
+
+    def _capture_spans(self, s: DeviceSession) -> list[tuple[float, float]]:
+        cap = s.capture
+        if cap is None or s._t_origin_ns is None:
+            return []
+        o = s._t_origin_ns
+        return [((a - o) * 1e-9, (b - o) * 1e-9) for a, b, _, _ in cap.state.windows[-60:]]
 
     # ------------------------------------------------------------ calibration
     def open_calibration(self) -> CalibrationWizard | None:
@@ -722,9 +799,10 @@ class MainWindow(QMainWindow):
         seconds = float(self.window_box.currentData())
         bins = max(200, self.plot.width())
         end = self._view_end
-        w = s.buffer.window(seconds, bins, end)
+        w = s.fused_buffer.window(seconds, bins, end)
         self.plot.update_window(w, seconds)
         self.plot.update_ina(s.ina_buffer.window(seconds, bins, end) if len(s.ina_buffer) else None)
+        self.plot.set_acs_raw(s.buffer.window(seconds, bins, end) if self.plot.show_acs_raw else None)
         t1 = end if end is not None else (w.t_end if w is not None else None)
         if t1 is not None:
             t0 = t1 - seconds
@@ -732,6 +810,8 @@ class MainWindow(QMainWindow):
             self.lane.update_lane(s, t0, t1)
             self.lanes.update_lanes(s, t0, t1)
             self.plot.update_rule_lines([(t, r) for t, r, _ in list(s.rule_hits) if t0 <= t <= t1])
+            self.plot.set_captures(self._capture_spans(s))
+            self._update_states(s, t0, t1, end)
         else:
             self.lane.clear_lane()
             self.lanes.clear_lanes()
@@ -774,7 +854,7 @@ class MainWindow(QMainWindow):
         """Fast extremes come from the ACS724; levels and averages from the
         INA3221 when it is there, because it is far more accurate."""
         _, acs_now = s.buffer.latest(0.1)
-        _, acs_win = s.buffer.latest(seconds)
+        _, acs_win = s.fused_buffer.latest(seconds)
         acs_now, acs_win = finite(acs_now), finite(acs_win)
         _, ina_now = s.ina_buffer.latest(0.1)
         _, ina_win = s.ina_buffer.latest(seconds)
@@ -794,7 +874,7 @@ class MainWindow(QMainWindow):
         self.card_avg.set(*level(ina_win, acs_win, np.mean))
         self.card_min.set(*level(ina_win, acs_win, np.min))
         self.card_peak.set(fmt_current(float(acs_win.max())) if len(acs_win) else "—",
-                           "ACS724" if len(acs_win) else "")
+                           "fused" if len(acs_win) else "")
         self.card_volt.set(f"{float(v_now.mean()):.3f} V" if len(v_now) else "—",
                            "INA3221 CH3 bus" if len(v_now) else "")
         if len(ina_win) and len(v_win):
@@ -805,47 +885,3 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event) -> None:
         self.disconnect_device()
         super().closeEvent(event)
-
-
-class RecordDialog(QDialog):
-    """DUT name, notes and folder for a new recording."""
-
-    def __init__(self, folder: str, dut: str, parent=None) -> None:
-        super().__init__(parent)
-        self.setWindowTitle("Record")
-        self.folder = folder
-        lay = QVBoxLayout(self)
-        form = QFormLayout()
-        self.dut = QLineEdit(dut)
-        self.dut.setPlaceholderText("e.g. RAK4631 node 3")
-        self.notes = QLineEdit()
-        self.notes.setPlaceholderText("firmware, settings, battery…")
-        row = QHBoxLayout()
-        self.folder_label = QLabel(folder)
-        self.folder_label.setObjectName("hint")
-        browse = QPushButton("Change…")
-        browse.clicked.connect(self._browse)
-        row.addWidget(self.folder_label, 1)
-        row.addWidget(browse)
-        form.addRow("DUT", self.dut)
-        form.addRow("Notes", self.notes)
-        form.addRow("Folder", row)
-        lay.addLayout(form)
-        hint = QLabel("Everything is recorded raw (both current paths, events, the serial log), "
-                      "so it can be reprocessed later. Stop the stream or press the button "
-                      "again to finish.")
-        hint.setObjectName("hint")
-        hint.setWordWrap(True)
-        lay.addWidget(hint)
-        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        buttons.button(QDialogButtonBox.Ok).setText("Start recording")
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        lay.addWidget(buttons)
-        self.resize(560, 220)
-
-    def _browse(self) -> None:
-        d = QFileDialog.getExistingDirectory(self, "Folder for recordings", self.folder)
-        if d:
-            self.folder = d
-            self.folder_label.setText(d)

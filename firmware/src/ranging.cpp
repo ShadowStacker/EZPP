@@ -6,6 +6,7 @@
 #include "config.h"
 #include "dut_power.h"
 #include "range.h"
+#include "triggers.h"
 
 namespace ranging {
 namespace {
@@ -67,7 +68,7 @@ void reset() {
   refresh_limits();
 }
 
-void on_acs_sample(uint16_t raw) {
+void on_acs_sample(uint16_t raw, uint64_t idx) {
   uint8_t p = g_win_pos;
   int32_t s = g_sum16 + raw - (g_win_fill == kWindow ? g_win[p] : 0);
   g_win[p] = raw;
@@ -79,6 +80,7 @@ void on_acs_sample(uint16_t raw) {
     g_win_fill = g_win_fill + 1;
     return;
   }
+  if (trigger::wants_current()) trigger::on_current((s - g_zero16) / (16 * g_cpa), idx);
   if (s >= g_oc16 && dut::on()) {
     const float ma = (s - g_zero16) / (16 * g_cpa) * 1000.0f;
     dut::trip_overcurrent(static_cast<int32_t>(ma));

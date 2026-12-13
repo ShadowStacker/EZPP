@@ -155,3 +155,16 @@ def test_compression_and_size(recorded):
         assert raw.chunks == (F.acs_chunk(100_000),) == (131072,)
     # Raw 200 kB/s at 100 kSPS; with everything else, compressed, well under that
     assert info.bytes < 0.15e6 * info.seconds + 0.2e6
+
+
+def test_a_fresh_process_reads_the_compressed_data(recorded):
+    """The LZ4 filter must be registered by the reader itself, not only by a
+    writer that happened to run in the same process."""
+    import subprocess
+    import sys
+    path, _, info = recorded
+    code = ("from ezpp.record.reader import Recording; r = Recording(%r); "
+            "t, v = r.acs_raw(0.5, 1.0); print(len(t))" % path)
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
+    assert out.returncode == 0, out.stderr
+    assert int(out.stdout.strip()) == pytest.approx(50_000, abs=2)

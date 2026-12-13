@@ -71,9 +71,13 @@ constexpr uint32_t kDutUartBaudMax = 3000000;
 constexpr uint32_t kDutUartIdleMs = 250;     // an unfinished line is sent after this
 constexpr size_t kDutUartRxBuffer = 8192;    // ~90 ms at 921600 baud
 
-// Reserved for later milestones (documented here so nothing else grabs them):
+// Triggers (milestone 8): a 100 µs pulse out on every trigger; an external
+// trigger in (3.3 V logic, pulled down).
+constexpr uint8_t kPinTrigOut = 8;
+constexpr uint8_t kPinTrigIn = 9;
+
+// Reserved (documented here so nothing else grabs them):
 //   7     INA3221 CRITICAL alert (not needed: the ACS724 trips faster)
-//   8/9   trigger out / in                            (M8)
 //   10-13 SPI, reserved for INA229 / fast ADC
 //   16/17 Wire1, reserved for INA228
 

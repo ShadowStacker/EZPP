@@ -36,6 +36,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from ezpp import __version__
+from ezpp.core import trigger as trg
 from ezpp.core.autorange import HIGH, LOW, AutoRanger, fast_target, join_cycle
 from ezpp.protocol import (
     RANGE_NAMES, EventKind, InaFlag, PacketType, Status, UartFlag, encode_acs_block,
@@ -219,6 +220,11 @@ class SimTransport:
         self.ina_model.vbus_gain = self.errors.vbus_gain
         self.serial = serial
         self.sim_wave = True
+        # Milestone 8: the device trigger
+        self.trig = {"source": "OFF", "marker": 0, "cond": "RISE", "level_mA": 50.0, "hyst_mA": 5.0,
+                     "time_us": 1000, "holdoff_ms": 0, "mode": "NORMAL"}
+        self.trig_det = trg.TriggerDetector()
+        self.trig_armed = False
         stored = SimTransport.eeprom.get(serial)
         self.cal = json.loads(json.dumps(stored or CAL_DEFAULT))
         self.cal_source = "eeprom" if stored else "default"
@@ -343,6 +349,7 @@ class SimTransport:
             "markers": {"pins": list(MARKER_PINS), "enabled": self.marker_mask},
             "uart": {"rx_pin": 0, "on": self.uart_on, "baud": self.uart_baud,
                      "max_line": UART_MAX_LINE},
+            "trigger": {"out_pin": 8, "in_pin": 9, "sources": ["CURRENT", "MARKER", "EXT"]},
             "sim": True,
         }
 
@@ -552,7 +559,7 @@ class SimTransport:
         if k.startswith("CAL:"):
             return self._cal_command(k, args, line)
         if k.startswith("TRIG"):
-            return "ERR 105 not implemented yet"
+            return self._trig_command(k, args)
         return "ERR 101 unknown command"
 
     # ------------------------------------------------------------ device state
@@ -686,6 +693,96 @@ class SimTransport:
         self.marker_level[i] = level
         self.marker_edges[i] += 1
         self._event(t_ns, EventKind.MARKER, i, level, self.marker_edges[i])
+        if self.trig["source"] == "MARKER" and self.trig["marker"] == i:
+            self._trig_fires(self.trig_det.feed([t_ns], [level]), None)
+
+    # ---------------------------------------------------------- triggers (M8)
+    def _trig_command(self, k: str, args: list[str]) -> str:
+        c = self.trig
+        def num(s):
+            try:
+                return float(s)
+            except ValueError:
+                return None
+        if k == "TRIG:SRC":
+            a = args[0].upper() if args else ""
+            if a == "MARKER":
+                if len(args) < 2 or args[1] not in ("0", "1", "2", "3"):
+                    return "ERR 102 MARKER needs an input 0..3"
+                c["marker"] = int(args[1])
+            elif a not in ("OFF", "CURRENT", "EXT"):
+                return "ERR 102 expected OFF, CURRENT, MARKER <0..3> or EXT"
+            c["source"] = a
+        elif k == "TRIG:COND":
+            a = args[0].upper() if args else ""
+            if a not in trg.COND_NAMES:
+                return "ERR 102 expected RISE, FALL, LONGER or SHORTER"
+            c["cond"] = a
+        elif k in ("TRIG:LEVEL", "TRIG:HYST"):
+            v = num(args[0]) if args else None
+            lo, hi = (-3000, 3000) if k == "TRIG:LEVEL" else (0, 1000)
+            if v is None or not lo <= v <= hi:
+                return f"ERR 102 {'level' if k == 'TRIG:LEVEL' else 'hysteresis'} out of range"
+            c["level_mA" if k == "TRIG:LEVEL" else "hyst_mA"] = v
+        elif k in ("TRIG:TIME", "TRIG:HOLDOFF"):
+            if not args or not args[0].isdigit():
+                return "ERR 102 expected a whole number"
+            v = int(args[0])
+            if (k == "TRIG:TIME" and not 1 <= v <= 60_000_000) or (k == "TRIG:HOLDOFF" and v > 3_600_000):
+                return "ERR 102 out of range"
+            c["time_us" if k == "TRIG:TIME" else "holdoff_ms"] = v
+        elif k == "TRIG:MODE":
+            a = args[0].upper() if args else ""
+            if a not in ("NORMAL", "SINGLE"):
+                return "ERR 102 expected NORMAL or SINGLE"
+            c["mode"] = a
+        elif k in ("TRIG:ARM", "TRIG:DISARM"):
+            self.trig_armed = k == "TRIG:ARM"
+            self.trig_det.armed = self.trig_armed
+            return "OK"
+        elif k == "TRIG:FORCE":
+            if not self.streaming:
+                return "ERR 103 only while streaming"
+            self._event(self.now_ns(), EventKind.TRIGGER, 4, self.trig_det.count & 0xFFFF, 0)
+            return "OK"
+        elif k == "TRIG?":
+            return f"OK {int(self.trig_armed)},{self.trig_det.count}"
+        elif k == "TRIG:CONF?":
+            return "OK " + json.dumps({**c, "armed": self.trig_armed, "count": self.trig_det.count},
+                                      separators=(",", ":"))
+        else:
+            return "ERR 101 unknown command"
+        self._trig_configure()
+        return "OK"
+
+    def _trig_configure(self) -> None:
+        """Like trigger::apply(): CURRENT works in samples, digital sources in ns."""
+        c = self.trig
+        cond = trg.COND_NAMES.index(c["cond"])
+        mode = trg.SINGLE if c["mode"] == "SINGLE" else trg.NORMAL
+        if c["source"] == "CURRENT":
+            self.trig_det.configure(cond, c["level_mA"] * 1e-3, c["hyst_mA"] * 1e-3,
+                                    c["time_us"] * self.rate // 1_000_000,
+                                    c["holdoff_ms"] * self.rate // 1000, mode)
+        else:
+            self.trig_det.configure(cond, 0.5, 0.0, c["time_us"] * 1000,
+                                    c["holdoff_ms"] * 1_000_000, mode)
+        self.trig_det.armed = self.trig_armed
+
+    def _trig_fires(self, fires, avg) -> None:
+        c = self.trig
+        pulse = c["cond"] in ("LONGER", "SHORTER")
+        source = {"CURRENT": 1, "MARKER": 2, "EXT": 3}.get(c["source"], 0)
+        for f in fires:
+            if source == 1:
+                t = self._start_ns + f.t * 1_000_000_000 // self.rate
+                value = f.width * 1_000_000 // self.rate if pulse else \
+                    int(round(float(avg[f.index]) * 1e6))
+            else:
+                t = f.t
+                value = f.width // 1000 if pulse else 0
+            self._event(t, EventKind.TRIGGER, source, self.trig_det.count & 0xFFFF, value)
+        self.trig_armed = self.trig_det.armed
 
     def _uart_line(self, text: str, t_ns: int) -> None:
         if not self.uart_on:
@@ -802,6 +899,14 @@ class SimTransport:
                 self._set_dut(False, int(t[k]) + 1)
                 amps = self._amps_at(t) + noise
                 avg = fast_average(amps)
+        # Device trigger on the current (16-sample average, like the firmware)
+        if self.trig["source"] == "CURRENT":
+            ok = np.isfinite(avg)
+            if ok.any():
+                k0 = int(np.argmax(ok))
+                self._trig_fires(self.trig_det.feed(idx[k0:], avg[k0:]), avg[k0:])
+        elif self.trig["source"] == "MARKER" and self.trig["cond"] == "LONGER":
+            self._trig_fires(self.trig_det.poll(int(t[-1])), None)
         # Fast up-ranging
         if self.range_auto and self.ina_present:
             j0 = 0
@@ -890,6 +995,8 @@ class SimTransport:
         self._act_cycle = self._act_idx = 0
         self.marker_level = [0, 0, 0, 0]
         self.marker_edges = [0, 0, 0, 0]
+        self.trig_det.count = 0
+        self._trig_configure()          # samples vs ns depend on the rate
         self.streaming = True
         self._event(self.now_ns(), EventKind.STREAM, 1)
         for i in range(4):   # level of each enabled marker input

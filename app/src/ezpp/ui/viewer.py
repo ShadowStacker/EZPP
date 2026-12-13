@@ -1,5 +1,11 @@
 """Recording viewer: one window per opened .h5 file.
 
+The trace is the fused one (both paths, core/fusion.py), computed for the
+span on screen; power states, capture windows (shaded, and a Captures tab),
+and the discharge curve (DUT voltage against charge used, from the 1-second
+statistics) come with it.
+
+
 Zoom with the mouse wheel and drag to pan; the data for the visible span is
 fetched on every change, from the overview pyramid when zoomed out and from
 the raw samples when zoomed in, so a long recording stays fast. Below the
@@ -20,11 +26,17 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+import pyqtgraph as pg
+from PySide6.QtWidgets import QAbstractItemView, QHeaderView, QTableWidget, QTableWidgetItem
+
+from ezpp.core import fusion
+from ezpp.core import states as st_core
+from ezpp.core.livebuffer import Window
 from ezpp.core.uartlog import RuleSet
-from ezpp.record.reader import Recording
+from ezpp.record.reader import Recording, _reduce
 
 from . import theme
-from .lane import EventLanes, RangeLane
+from .lane import EventLanes, RangeLane, StateLane
 from .logpane import BottomTabs
 from .main_window import StatCard, fmt_current, fmt_power
 from .plot import CurrentPlot
@@ -49,11 +61,16 @@ def fmt_charge(c: float) -> str:
     return f"{mah * 1e3:.2f} µAh" if abs(mah) < 1e-2 else f"{mah:.4g} mAh"
 
 
+FUSE_RAW_MAX = 1_000_000   # samples on screen up to which the fusion runs on raw data
+
+
 class RecordingWindow(QMainWindow):
-    def __init__(self, path: str, rules: RuleSet | None = None, marker_names=None) -> None:
+    def __init__(self, path: str, rules: RuleSet | None = None, marker_names=None,
+                 state_defs=None) -> None:
         super().__init__()
         self.rec = Recording(path)
         self.rules = rules
+        self.state_defs = state_defs or list(st_core.DEFAULT_STATES)
         self.setWindowTitle(f"EZPP — {os.path.basename(path)}")
         self.resize(1360, 900)
         self._cursor: float | None = None
@@ -123,9 +140,11 @@ class RecordingWindow(QMainWindow):
         vb.enableAutoRange(y=True)
         vb.setAutoVisible(y=True)
         self.lane = RangeLane()
+        self.state_lane = StateLane()
         self.lanes = EventLanes()
         pl.addWidget(self.plot)
         pl.addWidget(self.lane)
+        pl.addWidget(self.state_lane)
         pl.addWidget(self.lanes)
         tl.addWidget(plot_frame, 1)
 
@@ -151,6 +170,22 @@ class RecordingWindow(QMainWindow):
         self.tabs.events.follow.setChecked(False)
         u.jump.connect(self.centre_on)
         self.tabs.events.jump.connect(self.centre_on)
+        self.tabs.states.edit_btn.setVisible(False)
+        self.captures = QTableWidget(0, 5)
+        self.captures.setHorizontalHeaderLabels(["#", "Start (s)", "Trigger (s)", "Length", "Trigger"])
+        self.captures.verticalHeader().hide()
+        self.captures.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.captures.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.captures.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.captures.cellClicked.connect(self._capture_clicked)
+        self.tabs.insertTab(3, self.captures, "Captures")
+        self.discharge = pg.PlotWidget(background=theme.BG)
+        dp = self.discharge.getPlotItem()
+        dp.setLabel("bottom", "Charge used", units="mAh")
+        dp.setLabel("left", "DUT voltage", units="V")
+        dp.showGrid(x=True, y=True, alpha=0.15)
+        self._discharge = dp.plot(pen=pg.mkPen(theme.BLUE, width=1.6))
+        self.tabs.insertTab(4, self.discharge, "Discharge")
         split = QSplitter(Qt.Vertical)
         split.addWidget(top)
         split.addWidget(self.tabs)
@@ -166,6 +201,7 @@ class RecordingWindow(QMainWindow):
         self.tabs.events.reset()
         self.tabs.uart.pull(self.tl.uart)
         self.tabs.events.pull(self.tl.events)
+        self._load_captures()
         self._update_info()
 
     def _update_info(self) -> None:
@@ -221,7 +257,7 @@ class RecordingWindow(QMainWindow):
         before = r.duration_s
         try:
             r.refresh()
-            complete = bool(r.f.attrs.get("complete", False))
+            complete = bool(r.f.attrs.get("complete", False)) or r._ended()
         except Exception:
             return
         if r.duration_s != before:
@@ -239,8 +275,14 @@ class RecordingWindow(QMainWindow):
         t0, t1 = self.view_range()
         bins = max(200, self.plot.width())
         r = self.rec
-        self.plot.set_acs(r.acs_window(t0, t1, bins))
-        self.plot.update_ina(r.ina_window(t0, t1, bins) if r.ina_present else None)
+        acs = r.acs_window(t0, t1, bins)
+        ina = r.ina_window(t0, t1, bins) if r.ina_present else None
+        fused = self._fused(t0, t1, bins, acs, ina)
+        self.plot.set_acs(fused)
+        self.plot.update_ina(ina)
+        self.plot.set_acs_raw(acs if self.plot.show_acs_raw else None)
+        self.plot.set_captures([(a, b) for a, b, _, _ in self._caps if b >= t0 and a <= t1])
+        self._update_states(t0, t1)
         self.lane.update_lane(self.tl, t0, t1)
         self.lanes.update_lanes(self.tl, t0, t1)
         self.plot.update_rule_lines([(t, n) for t, n, _ in self.tl.rule_hits if t0 <= t <= t1])
@@ -261,6 +303,61 @@ class RecordingWindow(QMainWindow):
                           f"avg {fmt_power(e / st.seconds)}" if np.isfinite(e) and st.seconds else "")
         self.c_volt.set(f"{st.v_mean:.3f} V" if np.isfinite(st.v_mean) else "—",
                         "INA3221" if np.isfinite(st.v_mean) else "")
+
+    def _fused(self, t0: float, t1: float, bins: int, acs, ina) -> Window | None:
+        """Raw samples on screen: fuse them; otherwise move each bin's ACS724
+        envelope onto the INA3221 mean."""
+        r = self.rec
+        if acs is None or not r.ina_present:
+            return acs
+        if (t1 - t0) * self._rate() <= FUSE_RAW_MAX:      # the full fusion, sample by sample
+            t, a = r.acs_raw(t0, t1)
+            if len(t):
+                ti, ii, _ = r.ina_joined(t0 - 0.01, t1 + 0.01)
+                f = fusion.fuse(t, a, ti, ii, r.ina.window_s / 2, r.ina.cycle_s)
+                return _reduce(t, np.column_stack([f, f, f]), t0, t1, bins)
+        if ina is None:
+            return acs
+        ok = np.isfinite(ina.vmean)
+        if not ok.any():
+            return acs
+        # the INA3221 mean at every bin, interpolated over bins it has no reading in
+        im = np.interp(acs.t, ina.t[ok], ina.vmean[ok])
+        lo, hi, mean = fusion.fuse_bins(acs.vmin, acs.vmax, acs.vmean, im)
+        return Window(acs.t, lo.astype(np.float32), hi.astype(np.float32),
+                      mean.astype(np.float32), acs.t_end)
+
+    def _update_states(self, t0: float, t1: float) -> None:
+        r = self.rec
+        span = max(t1 - t0, 1e-6)
+        bins = int(min(max(span / 1e-3, 200), 20_000))
+        acs = r.acs_window(t0, t1, bins)
+        ina = r.ina_window(t0, t1, bins) if r.ina_present else None
+        w = self._fused(t0, t1, bins, acs, ina)
+        if w is None or not len(w.t):
+            self.state_lane.update_states([], self.state_defs, t0, t1)
+            return
+        dt = span / bins
+        state = st_core.classify(w.t, w.vmean, dt, self.state_defs, self.tl.marker_history,
+                                 list(self.tl.rule_hits))
+        self.state_lane.update_states(st_core.segments(w.t, state, dt), self.state_defs, t0, t1)
+        self.tabs.states.show_rows(st_core.summarize(w.vmean, state, dt, self.state_defs), span)
+
+    def _load_captures(self) -> None:
+        self._caps = self.rec.captures()
+        self.captures.setRowCount(len(self._caps))
+        for i, (a, b, trig, desc) in enumerate(self._caps):
+            for c, v in enumerate([str(i + 1), f"{a:.3f}", f"{trig:.3f}", fmt_duration(b - a), desc]):
+                self.captures.setItem(i, c, QTableWidgetItem(v))
+        st = self.rec.stats_1s()
+        if len(st):
+            q = np.cumsum(np.nan_to_num(st["charge_C"])) / 3.6
+            self._discharge.setData(q, st["v_mean"], connect="finite")
+
+    def _capture_clicked(self, row: int, _col: int) -> None:
+        a, b, _, _ = self._caps[row]
+        pad = 0.05 * (b - a)
+        self.set_view(a - pad, b + pad)
 
     def closeEvent(self, event) -> None:
         self._live.stop()

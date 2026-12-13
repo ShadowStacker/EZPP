@@ -1,6 +1,6 @@
 # EZPP specification — protocol v1 and recording format v1
 
-Status: **draft 1** (milestones 1–7 implemented). This document is the contract
+Status: **draft 1** (milestones 1–8 implemented). This document is the contract
 between the firmware (`firmware/`) and the PC app (`app/`). Change it first,
 then the code. Any incompatible change bumps the protocol or format version.
 
@@ -148,7 +148,7 @@ ignored when the ranges are joined (§4).
 | 1 | RANGE | new range (0 LOW, 1 MID, 2 HIGH) | old range | 1 if auto-ranging switched, 0 if a command did |
 | 2 | MARKER | input 0–3 (M0–M3) | level | edges on this input since stream start. A level report (at stream start, or when the input is enabled) repeats the count, so a jump of more than 1 means lost events |
 | 3 | LTC_TICK | 1 = discharge (current towards the DUT), 0 = charge | 1 if simulated | net ticks since stream start (discharge +1, charge −1) |
-| 4 | TRIGGER | trigger id | 0 | 0 |
+| 4 | TRIGGER | source: 1 current, 2 marker, 3 external input, 4 forced | trigger count (wraps) | current in µA at the trigger (source 1, RISE / FALL), pulse width in µs (LONGER / SHORTER), else 0 |
 | 5 | DUT_POWER | 0 off / 1 on | 0 | 0 |
 | 6 | FAULT | fault code (below) | 0 | detail |
 | 7 | STREAM | 0 stopped / 1 started | 0 | 0 |
@@ -243,7 +243,17 @@ with the same codes as the command port, e.g. `104 INA3221 I2C error (3 so far)`
 | `CAL:NOTE <text>` | `OK` | M6 | up to 31 printable ASCII characters, e.g. the meter used |
 | `CAL:DEFAULTS` | `OK` | M6 | nominal values (not saved until `CAL:SAVE`) |
 | `CAL:SAVE` | `OK` | M6 | writes the calibration to EEPROM and reads it back; not while streaming (`ERR 103`: the flash write stalls sampling); `ERR 104` if it does not verify |
-| `TRIG:…` | | M8 | reserved; currently `ERR 105` |
+| `TRIG:SRC OFF` / `CURRENT` / `MARKER <0..3>` / `EXT` | `OK` | M8 | what the device trigger watches (§3.3); default OFF |
+| `TRIG:COND RISE` / `FALL` / `LONGER` / `SHORTER` | `OK` | M8 | rises above, falls below, stays above for longer than, pulse shorter than |
+| `TRIG:LEVEL <mA>` | `OK` | M8 | CURRENT: −3000 … 3000, default 50 |
+| `TRIG:HYST <mA>` | `OK` | M8 | CURRENT: 0 … 1000, default 5 |
+| `TRIG:TIME <µs>` | `OK` | M8 | LONGER / SHORTER: 1 … 60 000 000, default 1000 |
+| `TRIG:HOLDOFF <ms>` | `OK` | M8 | no new trigger this long after one; 0 … 3 600 000, default 0 |
+| `TRIG:MODE NORMAL` / `SINGLE` | `OK` | M8 | SINGLE disarms after the first trigger |
+| `TRIG:ARM` / `TRIG:DISARM` | `OK` | M8 | |
+| `TRIG:FORCE` | `OK` | M8 | a trigger now (source 4); only while streaming |
+| `TRIG?` | `OK <armed>,<count>` | M8 | count since stream start |
+| `TRIG:CONF?` | `OK <json>` | M8 | `{"source":"CURRENT","marker":0,"cond":"RISE","level_mA":50,"hyst_mA":5,"time_us":1000,"holdoff_ms":0,"mode":"NORMAL","armed":true,"count":3}` |
 
 The `CAL:` setters change the calibration in use at once (it becomes
 "unsaved"); a power cycle without `CAL:SAVE` brings back the saved one.
@@ -296,6 +306,27 @@ with `UART ON`. A switched-off DUT prints nothing and its markers stay low.
   estimated to within about a millisecond. RX has no pull-up, so the
   capture feeds no current into the DUT. Lines go out only while streaming;
   `UART:LAST?` works at any time.
+
+### 3.3 Triggers (M8)
+
+The device checks one trigger condition while streaming, on every sample:
+
+- **CURRENT**: the ACS724's 16-sample average (the same one the fast range
+  path uses), against `TRIG:LEVEL` with `TRIG:HYST`: "high" starts at the
+  level and ends below level − hysteresis (mirrored for FALL). Times are
+  counted in samples, so a trigger's time is exact to the sample.
+- **MARKER** / **EXT**: a marker input, or the external trigger input (pin 9,
+  3.3 V logic, pulled down); high = 1.
+
+Conditions: RISE / FALL (the crossing), LONGER (high for longer than
+`TRIG:TIME`; the event is stamped with the start of the pulse, once the
+time has passed), SHORTER (a high pulse shorter than `TRIG:TIME`, stamped
+with its start, reported when it ends). `TRIG:HOLDOFF` ignores triggers that
+close after one; SINGLE disarms after one. Each trigger is an EVENT TRIGGER
+(§2.3) and a 100 µs high pulse on the trigger output (pin 8), to start other
+instruments. The device only finds triggers; what to record around them is
+the app's job (§6.1). The logic is `lib/ezpp_core/trigger.cpp`; the app's
+simulator uses the same in Python (`app/src/ezpp/core/trigger.py`).
 
 ## 4. Capability descriptor
 
@@ -369,6 +400,40 @@ and since M5:
 "markers": { "pins": [20, 21, 22, 23], "enabled": 0 },
 "uart": { "rx_pin": 0, "on": false, "baud": 115200, "max_line": 480 }
 ```
+
+and since M8:
+
+```json
+"trigger": { "out_pin": 8, "in_pin": 9, "sources": ["CURRENT", "MARKER", "EXT"] }
+```
+
+### 4.1 Fusion (M8, app)
+
+One current trace from both paths (`app/src/ezpp/core/fusion.py`):
+
+1. *Correction*: for every INA3221 reading, the difference to the ACS724's
+   mean over the same conversion window estimates the ACS724's offset; a
+   running median of 9, interpolated in time, is added to every ACS724
+   sample. The fused trace thus has the INA3221's accuracy and the
+   ACS724's speed.
+2. *Noise gate*: where the corrected ACS724, averaged over 16 samples, agrees
+   with the (interpolated) INA3221 within 4 σ of its noise, the current is
+   steady and the INA3221's value is used, so µA-level currents are not
+   buried in the ACS724's ~3 mA noise. Spikes and edges keep the ACS724.
+
+Without an INA3221 the fused trace is the ACS724. Recordings keep both paths
+raw; the fused trace is computed when viewed. Zoomed out (overview levels),
+each bin's ACS724 envelope is moved onto the INA3221 mean.
+
+### 4.2 Power states (M8, app)
+
+A list of states, each a current band (optionally only while a marker input
+is high, or between two UART rules) with a minimum duration
+(`app/src/ezpp/core/states.py`). The fused trace, in 1 ms bins, is classified
+top to bottom: a stretch gets the first state whose rule holds for at least
+its minimum duration; shorter stretches fall through to the states below;
+the rest is "Other". The app shows a state lane and time, average current
+and charge per state.
 
 ## 5. Calibration (M6)
 
@@ -459,7 +524,9 @@ One HDF5 file per recording, written by the app. Types are numpy names
 /events           table: t_ns int64, kind uint8, a uint8, b uint16, value int32          (EVENT, §2.3)
 /uart/lines       table: t_ns int64, flags uint8, offset uint64, length uint32           (UART_LINE)
 /uart/text        uint8[]     the lines' bytes, back to back; a line is text[offset : offset+length]
-/captures         table: start_ns int64, end_ns int64, trigger_ns int64, description S64 (M8; empty)
+/captures         table: start_ns int64, end_ns int64, trigger_ns int64, description S64   one per capture (§6.1)
+/end              one row when closed properly: t_end_ns int64, duration_s, wall_time_end (float64),
+                  packets_lost int64, ina_invalid int64, captures int64, stop_reason S64
 /stats/1s         table: t_ns int64, mean, min, max, charge_C, energy_J, v_mean (float64)
 /overview/acs/L1…L5    float32[n, 3]: min, max, mean amps per bin of 1 ms, 10 ms, 100 ms, 1 s, 10 s
 /overview/ina/L2…L5    the same for the joined INA3221 current (10 ms … 10 s)
@@ -483,11 +550,33 @@ One HDF5 file per recording, written by the app. Types are numpy names
   second, so the file can be read while it grows and survives a crash.
   Compressed datasets (`/acs/raw`, `/ina/samples`) are written a whole chunk
   at a time, so a crash loses at most the newest chunk (about 1–3 s); the
-  rest are uncompressed and written in place. `complete` stays false until
-  the file was closed properly.
+  rest are uncompressed and written in place. A file was closed properly if
+  `/end` has its row (the root attributes repeat it when they can: they
+  cannot change in SWMR mode, nor while another program has the file open).
 - **Compression:** LZ4 via `hdf5plugin` (gzip level 1 without it). About
   100 kB/s at 100 kSPS, i.e. ~375 MB per hour.
 - Readers must ignore groups and attributes they do not know.
+
+### 6.1 Capture modes (M8)
+
+`/meta` `settings.capture` holds the capture setup
+(`app/src/ezpp/record/capture.py`):
+
+| mode | raw samples (`/acs/raw`, `/ina/samples`) | everything else |
+|---|---|---|
+| continuous | all | all |
+| triggered | inside a window around each trigger: `pre_s` before to `post_s` after | all |
+| interval | `length_s` every `every_s` | all |
+| rundown | inside trigger windows, if a trigger is set; no 1 ms / 10 ms overview levels (days of data) | all |
+
+"Everything else" is the events, the serial log, `/stats/1s` and the
+overview, so charge totals have no gaps between captures. A capture's trigger
+is a device trigger (§3.3), a UART rule, or the DUT being switched on,
+optionally followed by a second condition (a UART rule matching from 50 ms
+before to `then_s` after it, in either order); with a hold-off and re-arm
+(every match, or single). The recording stops at the first stop condition:
+duration, number of captures, charge used, DUT voltage below a level for a
+second, a UART rule, free disk space; `/end` `stop_reason` says which.
 
 ## 7. Versioning
 
