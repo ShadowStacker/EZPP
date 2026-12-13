@@ -1,6 +1,6 @@
 # EZPP specification — protocol v1 and recording format v1
 
-Status: **draft 1** (milestones 1–2 implemented). This document is the contract
+Status: **draft 1** (milestones 1–5 implemented). This document is the contract
 between the firmware (`firmware/`) and the PC app (`app/`). Change it first,
 then the code. Any incompatible change bumps the protocol or format version.
 
@@ -80,7 +80,7 @@ a5 5a 01 02 08 00 01 00 00 ca 9a 3b 00 00 00 00 20 aa
 | `0x10` | ACS_BLOCK | M2 | see below |
 | `0x11` | INA_BLOCK | M3 | see below |
 | `0x20` | EVENT | M1 | `i64 t_ns`, `u8 kind`, `u8 a`, `u16 b`, `i32 value` |
-| `0x30` | UART_LINE | M5 | `i64 t_ns`, then the line as bytes (no line ending) |
+| `0x30` | UART_LINE | M5 | `i64 t_ns`, `u8 flags`, `u8 reserved`, then the line as bytes (see below) |
 | `0x40` | STATUS | M1 | see below |
 | `0x7F` | ERROR | M1 | `u16 code`, then UTF-8 message |
 
@@ -132,13 +132,22 @@ STATUS `ina_missed` instead. Records of a channel whose shunt is bypassed in
 the current range are still sent (they read the bypass FET's share) and are
 ignored when the ranges are joined (§4).
 
+**UART_LINE (0x30)** — one line the DUT printed on its serial port (§3.2):
+
+| Field | Type | Notes |
+|---|---|---|
+| `t_ns` | i64 | arrival of the line's first character |
+| `flags` | u8 | bit 0 `PARTIAL`: no line end (cut at `max_line` bytes, or the DUT went quiet for 250 ms mid-line; the rest follows as the next line). bit 1 `SIMULATED` |
+| `reserved` | u8 | 0 |
+| text | bytes | as received, without CR / LF and NUL bytes; usually UTF-8 or ASCII, may hold ANSI colour codes |
+
 **EVENT kinds:**
 
 | kind | Name | a | b | value |
 |---|---|---|---|---|
 | 1 | RANGE | new range (0 LOW, 1 MID, 2 HIGH) | old range | 1 if auto-ranging switched, 0 if a command did |
-| 2 | MARKER | pin index 0–3 | new level | 0 |
-| 3 | LTC_TICK | polarity (1 = discharge) | 0 | running tick count |
+| 2 | MARKER | input 0–3 (M0–M3) | level | edges on this input since stream start. A level report (at stream start, or when the input is enabled) repeats the count, so a jump of more than 1 means lost events |
+| 3 | LTC_TICK | 1 = discharge (current towards the DUT), 0 = charge | 1 if simulated | net ticks since stream start (discharge +1, charge −1) |
 | 4 | TRIGGER | trigger id | 0 | 0 |
 | 5 | DUT_POWER | 0 off / 1 on | 0 | 0 |
 | 6 | FAULT | fault code (below) | 0 | detail |
@@ -166,6 +175,7 @@ with the same codes as the command port, e.g. `104 INA3221 I2C error (3 so far)`
 | `temp_centi_c` | i16 | MCU temperature × 100 |
 | `acs_rate_hz` | u32 | current ACS sample rate |
 | `ina_missed` | u32 | INA3221 cycles not delivered since stream start (fw ≥ 0.2.0) |
+| `events_lost` | u32 | EVENTs dropped since stream start because the device's queue (256) was full (fw ≥ 0.4.0) |
 
 ## 3. Command protocol (command port)
 
@@ -214,7 +224,16 @@ with the same codes as the command port, e.g. `104 INA3221 I2C error (3 so far)`
 | `DUT:LIMIT <mA>` | `OK` | M4 | overcurrent cut-off, 50 … 3000, default 1000 |
 | `DUT:LIMIT?` | `OK <mA>` | M4 | |
 | `DUT:FAULT?` | `OK 0` / `OK 1,<mA>` | M4 | the last overcurrent trip, until `DUT:PWR ON` |
-| `CAL:…`, `UART:…`, `TRIG:…` | | M5+ | reserved; currently `ERR 105` |
+| `LTC?` | `OK <net>,<discharge>,<charge>` | M5 | LTC4150 ticks since stream start (or power-up) |
+| `MARK:EN <mask>` | `OK` | M5 | marker inputs to use, bit i = Mi (0 … 15); default 0. Newly enabled inputs send EVENT MARKER with their level |
+| `MARK:EN?` | `OK <mask>` | M5 | |
+| `MARK?` | `OK <m0>,<m1>,<m2>,<m3>` | M5 | levels now: `0`, `1`, or `-` for an input that is off |
+| `UART ON` / `OFF` | `OK` | M5 | DUT serial-log capture on pin 0; default OFF |
+| `UART?` | `OK <on>,<baud>,<lines>,<bytes>` | M5 | lines and bytes received since power-up |
+| `UART:BAUD <baud>` | `OK` | M5 | 300 … 3 000 000, default 115 200, 8N1; allowed while streaming |
+| `UART:BAUD?` | `OK <baud>` | M5 | |
+| `UART:LAST?` | `OK <line>` | M5 | the latest complete line (`OK` alone if none), for checking the wiring without streaming |
+| `CAL:…`, `TRIG:…` | | M6+ | reserved; currently `ERR 105` |
 
 ### 3.1 Auto-ranging (M4)
 
@@ -239,6 +258,32 @@ Two paths decide; thresholds are in the descriptor (`autorange`):
 device sends EVENT FAULT (overcurrent) and EVENT DUT_POWER 0. Like
 auto-ranging it acts while streaming; the polyfuse protects at other times.
 
+### 3.2 Markers, LTC4150 and the DUT's serial log (M5)
+
+All three time-stamp what the DUT does, on the same device clock as the
+current, so the app can line them up with the trace. With `SIM ON` the
+simulated node drives them too (in step with its waveform): M0 high while
+transmitting, M1 while receiving, M2 during BLE spikes, Meshtastic-style log
+lines, and LTC4150 ticks from the simulated current. LTC4150 ticks and log
+lines come with `SIMULATED` set; markers only while enabled, log lines only
+with `UART ON`. A switched-off DUT prints nothing and its markers stay low.
+
+- **Markers** (M0–M3, pins 20–23, 3.3 V logic): every edge is time-stamped in
+  its interrupt (well under 1 µs). A pulse too short to see both edges is
+  still reported as two edges at the same time. The inputs have no pull
+  resistors, so they draw no current from the DUT; an enabled input that is
+  not connected floats, and one that fires more than 5000 times a second is
+  switched off (ERROR 104).
+- **LTC4150** (INT pin 2, POL pin 3): each INT pulse is `C_per_tick` coulombs
+  (0.6144 C = 0.1707 mAh with the breakout's 0.05 Ω). Time-stamped in its
+  interrupt. Far too coarse for short events (at 10 mA a tick takes a minute),
+  it is an independent check on the charge over long runs.
+- **Serial log** (Serial1, DUT TX → pin 0, 8N1): bytes are assembled into lines
+  on the device; a line is stamped with the arrival of its first character,
+  estimated to within about a millisecond. RX has no pull-up, so the
+  capture feeds no current into the DUT. Lines go out only while streaming;
+  `UART:LAST?` works at any time.
+
 ## 4. Capability descriptor
 
 Sent in HELLO and returned by `SYS:DESC?`. The app builds its channel list and
@@ -261,7 +306,9 @@ conversions from it, so a new sensor needs no app-core changes.
       "channels": [
         { "ch": 1, "shunt_ohm": 0.1,  "ranges": [0, 1, 2] },
         { "ch": 2, "shunt_ohm": 1.0,  "ranges": [0, 1] },
-        { "ch": 3, "shunt_ohm": 10.0, "ranges": [0] } ] }
+        { "ch": 3, "shunt_ohm": 10.0, "ranges": [0] } ] },
+    { "id": "ltc4150", "kind": "coulomb_counter", "int_pin": 2, "pol_pin": 3,
+      "sense_ohm": 0.05, "C_per_tick": 0.614439 }
   ],
   "sim": false
 }
@@ -291,13 +338,23 @@ a range switch) the cycle is a gap. So in LOW range a 122 mA pulse that
 overflows the 10 Ω channel is still measured, on the 1 Ω channel.
 
 `present` is false when no INA3221 answered at power-up (it is true with
-`SIM ON`). Later milestones add entries such as `ltc4150`, `markers`, `uart`.
+`SIM ON`).
+
+**LTC4150:** charge = net ticks · `C_per_tick` coulombs (÷ 3.6 for mAh). There
+is no presence flag: the chip cannot be detected until it ticks.
 
 Since M4 the descriptor also has, at the top level:
 
 ```json
 "autorange": { "up_mA": [6, 90], "down_mA": [4, 60], "fast_up_mA": [12, 140], "hold_ms": 5 },
 "dut_power": { "limit_mA": 1000 }
+```
+
+and since M5:
+
+```json
+"markers": { "pins": [20, 21, 22, 23], "enabled": 0 },
+"uart": { "rx_pin": 0, "on": false, "baud": 115200, "max_line": 480 }
 ```
 
 ## 5. Calibration (M6)
@@ -318,7 +375,7 @@ are numpy names (`int64` = 8-byte signed, `uint8` = 1-byte unsigned).
 /acs/segments     table: first_sample uint64, t0_ns int64, dt_ns uint32  — one row per unbroken run
 /ina/samples      table: t_ns int64, ch uint8, range uint8, flags uint8, cycle uint8, shunt int16, bus int16
 /events           table: t_ns int64, kind uint8, a uint8, b uint16, value int32
-/uart             table: t_ns int64, text (variable-length UTF-8)
+/uart             table: t_ns int64, flags uint8, text (variable-length UTF-8)
 /captures         table: start_ns int64, end_ns int64, trigger_ns int64, description
 /stats/1s         table: t_ns int64, mean, min, max, charge_C, energy_J, v_mean (float64)
 /overview/L1…L6   table: t0_ns int64, min float32, max float32, mean float32 — 10 kHz, 1 kHz, 100 Hz, 10 Hz, 1 Hz, 0.1 Hz

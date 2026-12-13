@@ -4,12 +4,14 @@ A low-cost current and power profiler for battery-powered devices (built for
 nRF52 and ESP32 LoRa mesh nodes), made from inexpensive modules around a
 **Teensy 4.0**, with a Windows app for control, live view and analysis.
 
-> **Status: milestones 1–4.** The firmware streams the ACS724 fast path and
+> **Status: milestones 1–5.** The firmware streams the ACS724 fast path and
 > the INA3221 precise path over USB, switches ranges by itself (auto-ranging)
-> or on command, and controls the DUT's power with an overcurrent cut-off.
-> The app shows both traces live, joins the three shunt ranges into one
-> accurate trace, shows a range lane, and reports current, voltage and power.
-> LTC4150, markers, serial-log capture, recording and the rest are next (see
+> or on command, controls the DUT's power with an overcurrent cut-off, and
+> time-stamps what the DUT does: its serial log, four marker inputs and the
+> LTC4150 coulomb counter. The app shows both traces live, joins the three
+> shunt ranges into one accurate trace, lines the DUT's log up with the
+> current (UART rules turn log lines into events), and cross-checks the charge
+> three ways. Calibration, recording and the rest are next (see
 > [Roadmap](#roadmap)).
 
 ## Repository layout
@@ -84,7 +86,35 @@ the firmware starts. While streaming, the firmware switches it off within
 about 0.2 ms if the current passes the limit (`DUT:LIMIT`, default 1000 mA).
 Without the FET fitted, pin 6 simply does nothing.
 
-The other pins are already reserved for later milestones; see
+### What the DUT is doing: serial log, markers, LTC4150
+
+The DUT's ground must be the Teensy's ground (it already is if the INA3221 is
+fitted: its bus inputs need it). Signals from the DUT are 3.3 V logic: the
+Teensy 4.0's pins are **not 5 V tolerant**.
+
+```
+DUT TX (serial log)  ── 1 kΩ ── Teensy pin 0 (RX1)      pin 1 stays unconnected
+DUT GPIOs            ── 1 kΩ ── Teensy pins 20–23 (markers M0–M3)
+LTC4150 INT ── Teensy pin 2       LTC4150 POL ── Teensy pin 3
+LTC4150 VIO ── Teensy 3.3V        LTC4150 GND ── Teensy GND
+```
+
+- **Serial log:** turn on *Capture* in the app's UART log tab (or `UART ON`),
+  at the DUT's baud rate (115200 for Meshtastic). Each line is time-stamped
+  with the arrival of its first character. The RX pin has no pull-up and
+  pin 1 is never driven, so the capture feeds no current into the DUT, and a
+  switched-off DUT is not powered through its TX pin.
+- **Markers:** make the DUT's firmware set a GPIO while it is in a state you
+  want to see (radio on, a task running). Every edge is time-stamped in an
+  interrupt. Turn on only the inputs that are wired (*Rules & markers…* in the
+  app, or `MARK:EN`): they have no pull resistors, so they draw nothing from
+  the DUT, and an unconnected one floats.
+- **LTC4150** (e.g. the SparkFun breakout, 0.05 Ω): sits right after the polyfuse in the current
+  path (see the diagram above). It ticks once per 0.1707 mAh, independently of
+  everything else, so over a long run it checks the INA3221 and ACS724
+  totals. Leave its INT/CLR jumper closed so INT pulses by itself.
+
+The remaining pins are reserved for later milestones; see
 [`firmware/src/config.h`](firmware/src/config.h).
 
 ## Firmware
@@ -103,7 +133,7 @@ binary data stream. You can talk to the command port with any serial terminal
 (e.g. `pio device monitor`):
 
 ```
-*IDN?            → OK EZPP,teensy40,13024871,0.2.0
+*IDN?            → OK EZPP,teensy40,13024871,0.4.0
 INA?             → OK 1,0,0          (1 = INA3221 found)
 INA:READ?        → OK 1.240,0.880,0.000,4.976,4.968,4.960
                    (shunt mV on CH1–CH3, then bus volts: handy for checking wiring)
@@ -112,6 +142,11 @@ DUT:PWR CYCLE 500 → OK     (DUT off for 0.5 s, then on again)
 ACS:RATE 50000   → OK
 SIM ON           → OK      (on-device test signal instead of the sensors)
 SIM:LOAD 50      → OK      (adds 50 mA to the test signal: watch it range up)
+UART:BAUD 115200 → OK
+UART ON          → OK      (capture the DUT's serial log)
+UART:LAST?       → OK DEBUG | 00:00:19 19 [RadioIf] Started Tx (id=0x3f2a9c11 len=48)
+MARK:EN 3        → OK      (use marker inputs M0 and M1)
+LTC?             → OK 2,2,0
 STREAM START     → OK
 ```
 
@@ -130,7 +165,7 @@ ezpp --sim                    # start straight away with the built-in simulator
 - **Simulator (no hardware):** pick it in the device list. It speaks the same
   protocol as the Teensy and produces a LoRa-mesh-node waveform (sleep, BLE
   spikes, 122 mA transmit, 6 mA receive).
-- **On-device test signal:** connect to the real Teensy, tick the box, press
+- **On-device test signal:** connect to the real Teensy, tick *Test signal*, press
   Start. The firmware sends the same synthetic waveform, which tests the USB
   link and the app without any sensor attached.
 - **Range:** AUTO, or a fixed LOW / MID / HIGH, also while streaming. In AUTO
@@ -145,6 +180,24 @@ ezpp --sim                    # start straight away with the built-in simulator
   INA3221 (slower, ~460 readings/s, but far more accurate). The Now, Average
   and Minimum cards use the INA3221 when it is present; Peak always uses the
   ACS724, because only it is fast enough to catch short spikes.
+- **UART log** (bottom tabs): the DUT's serial log, with each line's level and
+  the UART rules it matched. *Capture* and the baud rate are the device's
+  settings. Click a line to show that moment on the plot (the view stops
+  following; *● Live* goes back). *Rules & markers…* edits the rules (with
+  Meshtastic and MeshCore presets and a box to try a line) and names the
+  marker inputs. A matching line becomes an event: a label on the UART lane,
+  a dashed line on the plot, a row in the **Events** tab, which lists
+  everything (rule matches, marker edges, range switches, DUT power, faults,
+  LTC4150 ticks).
+- **Lanes** under the range lane: UART (a tick per line, rule names), one per
+  marker input (named, e.g. "M0 TX"), and LTC4150 ticks.
+- **Charge cross-check:** charge since Start from the INA3221 (the
+  reference), the ACS724 and the LTC4150. The LTC4150 is coarse (one tick per
+  0.1707 mAh), so it agrees to within a tick; it says *waiting* until it can.
+- With the simulator (or *Test signal*), the simulated node also prints a
+  Meshtastic-style log and drives M0 (transmit), M1 (receive) and M2 (BLE
+  spikes), so all of this can be tried without hardware.
+- The app remembers the rules, marker names and capture settings.
 - **Zero:** removes the ACS724's offset. With an INA3221 it lines the ACS724
   up with the INA3221, so the device under test can stay on; without one,
   switch the device off first. Full calibration arrives in milestone 6.
@@ -159,7 +212,7 @@ Run the tests with `pytest app`.
 | 2 | ACS724 sampling (timer-triggered ADC) | Live plot, stats | ✅ |
 | 3 | INA3221 driver + INA packets, manual ranges | Conversion, range joining, INA trace | ✅ |
 | 4 | Auto-ranging, DUT power switch, overcurrent cut-off | Range lane, invalid-sample marking, DUT controls | ✅ |
-| 5 | LTC4150, markers, DUT serial-log capture | Events, serial-log pane, rules | |
+| 5 | LTC4150, markers, DUT serial-log capture | Events, serial-log pane, rules | ✅ |
 | 6 | Calibration in EEPROM | Calibration wizard | |
 | 7 | | `.h5` recording, reopening, fast zoom | |
 | 8 | Triggers on the device | Fusion, states, capture modes | |

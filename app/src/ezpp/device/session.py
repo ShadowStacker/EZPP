@@ -7,6 +7,7 @@ blocks on I/O.
 
 from __future__ import annotations
 
+import bisect
 import collections
 import json
 import threading
@@ -20,9 +21,10 @@ from ezpp.core.acs import AcsConversion
 from ezpp.core.autorange import AutoRangeConfig
 from ezpp.core.ina import InaConversion
 from ezpp.core.livebuffer import LiveBuffer
+from ezpp.core.uartlog import DEFAULT_PRESET, RuleSet, UartEntry, clean, split_level
 from ezpp.protocol import (
     RANGE_NAMES, AcsBlock, ErrorMsg, Event, EventKind, FaultCode, Hello, InaBlock, PacketType,
-    Status, StreamDecoder, parse,
+    Status, StreamDecoder, UartFlag, UartLine, parse,
 )
 
 from .transport import Transport
@@ -31,6 +33,54 @@ LIVE_SECONDS = 30.0
 MAX_LIVE_SAMPLES = 8_000_000
 INA_LIVE_POINTS = 200_000  # ~7 min at the default 458 cycles/s
 HISTORY = 20_000           # range switches, marks and invalid cycles kept for the lane
+UART_HISTORY = 50_000      # DUT log lines kept
+EVENT_HISTORY = 20_000     # entries of the Events list
+MARKERS = 4
+
+
+class History:
+    """A bounded, thread-safe list that the reader thread appends to and the
+    UI reads from. `total` counts every item ever added, so a reader can ask
+    for what is new since its last look even after old items fell off."""
+
+    def __init__(self, maxlen: int) -> None:
+        self._d: collections.deque = collections.deque(maxlen=maxlen)
+        self._lock = threading.Lock()
+        self.total = 0
+        self.generation = 0   # +1 on every clear()
+
+    def append(self, item) -> None:
+        with self._lock:
+            self._d.append(item)
+            self.total += 1
+
+    def clear(self) -> None:
+        with self._lock:
+            self._d.clear()
+            self.total = 0
+            self.generation += 1
+
+    def snapshot(self) -> list:
+        with self._lock:
+            return list(self._d)
+
+    def since(self, seen: int) -> tuple[list, int]:
+        """Items added after the first `seen` ones, and the new total."""
+        with self._lock:
+            n = min(self.total - seen, len(self._d))
+            items = list(self._d)[len(self._d) - n:] if n > 0 else []
+            return items, self.total
+
+    def __len__(self) -> int:
+        return len(self._d)
+
+
+@dataclass
+class EventEntry:
+    """One row of the Events list."""
+    t: float      # seconds since stream start
+    kind: str     # Range, Power, Fault, Marker, LTC4150, Rule, Stream, Device
+    text: str
 
 
 @dataclass
@@ -77,6 +127,28 @@ class DeviceSession:
         self.dut_on: bool | None = None
         self.dut_fault_mA: int | None = None
         self.dut_limit_mA: int | None = None
+        # Milestone 5: the DUT's serial log and UART rules, markers, LTC4150
+        self.rules = RuleSet.preset(DEFAULT_PRESET)
+        self.uart = History(UART_HISTORY)          # UartEntry
+        self.events = History(EVENT_HISTORY)       # EventEntry
+        self.rule_hits: collections.deque[tuple[float, str, str]] = collections.deque(maxlen=HISTORY)
+        self.uart_on: bool | None = None
+        self.uart_baud: int | None = None
+        self.marker_mask = 0
+        self.marker_names = [f"M{i}" for i in range(MARKERS)]
+        self.marker_history: list[collections.deque[tuple[float, int]]] = [
+            collections.deque(maxlen=HISTORY) for _ in range(MARKERS)]
+        self.marker_lost = 0
+        self._marker_count = [0] * MARKERS
+        self.ltc_ticks: collections.deque[tuple[float, int]] = collections.deque(maxlen=HISTORY)
+        self.ltc_net = 0
+        # Charge since stream start, in coulombs, for the cross-check
+        self.acs_charge_C = 0.0
+        self.ina_charge_C = 0.0
+        self.ina_charge_t: float | None = None   # time the INA3221 integral reaches
+        self._ina_last_A = 0.0
+        # ACS724 running total after each block, to compare over the INA's span
+        self._acs_cum: collections.deque[tuple[float, float]] = collections.deque(maxlen=4096)
         self.descriptor: dict = {}
         self.idn = ""
         self.status: Status | None = None
@@ -154,6 +226,12 @@ class DeviceSession:
         self.dut_fault_mA = int(fault.split(",")[1]) if fault and fault.startswith("1,") else None
         limit = ask("DUT:LIMIT?")
         self.dut_limit_mA = int(limit) if limit and limit.isdigit() else None
+        uart = ask("UART?")
+        if uart:
+            on, baud = uart.split(",")[:2]
+            self.uart_on, self.uart_baud = on == "1", int(baud)
+        mask = ask("MARK:EN?")
+        self.marker_mask = int(mask) if mask and mask.isdigit() else 0
 
     def start_stream(self) -> None:
         for b in (self.buffer, self.ina_buffer, self.vdut_buffer):
@@ -164,6 +242,20 @@ class DeviceSession:
         self.range_history.clear()
         self.invalid_marks.clear()
         self.marks.clear()
+        self.uart.clear()
+        self.events.clear()
+        self.rule_hits.clear()
+        self.rules.reset_counts()
+        for h in self.marker_history:
+            h.clear()
+        self._marker_count = [0] * MARKERS
+        self.marker_lost = 0
+        self.ltc_ticks.clear()
+        self.ltc_net = 0
+        self.acs_charge_C = self.ina_charge_C = 0.0
+        self.ina_charge_t = None
+        self._acs_cum.clear()
+        self._ina_last_A = 0.0
         if self.range in RANGE_NAMES:  # the range in force when the stream starts
             self.range_history.append((float("-inf"), RANGE_NAMES.index(self.range)))
         self.command("STREAM START")
@@ -204,6 +296,37 @@ class DeviceSession:
     def set_dut_limit(self, milliamps: int) -> None:
         self.command(f"DUT:LIMIT {milliamps}")
         self.dut_limit_mA = milliamps
+
+    def set_uart(self, on: bool | None = None, baud: int | None = None) -> None:
+        """DUT serial-log capture on or off, and its baud rate."""
+        if baud is not None:
+            self.command(f"UART:BAUD {baud}")
+            self.uart_baud = baud
+        if on is not None:
+            self.command(f"UART {'ON' if on else 'OFF'}")
+            self.uart_on = on
+
+    def set_markers(self, mask: int) -> None:
+        """Marker inputs to use: bit i = Mi."""
+        self.command(f"MARK:EN {mask}")
+        for i in range(MARKERS):  # a switched-off input stops its trace
+            if self.marker_mask & (1 << i) and not mask & (1 << i):
+                self.marker_history[i].clear()
+        self.marker_mask = mask
+
+    def set_rules(self, rules: RuleSet) -> None:
+        """New UART rules; they apply to lines from now on."""
+        self.rules = rules
+
+    @property
+    def ltc_C_per_tick(self) -> float | None:
+        s = self._sensor("ltc4150")
+        return float(s["C_per_tick"]) if s and "C_per_tick" in s else None
+
+    @property
+    def ltc_charge_C(self) -> float | None:
+        per = self.ltc_C_per_tick
+        return None if per is None else self.ltc_net * per
 
     @property
     def ina_present(self) -> bool:
@@ -282,6 +405,9 @@ class DeviceSession:
             amps = self.conv.to_amps(obj.samples, obj.supply_raw)
             t0 = float(self._seconds(obj.t0_ns))
             self.buffer.append_block(t0, obj.dt_ns * 1e-9, amps)
+            if self.streaming:
+                self.acs_charge_C += float(np.nansum(amps)) * obj.dt_ns * 1e-9
+                self._acs_cum.append((t0 + len(amps) * obj.dt_ns * 1e-9, self.acs_charge_C))
             if obj.supply_raw is not None:
                 self.supply_V = self.conv.supply_volts(obj.supply_raw)
             self.acs_blocks += 1
@@ -292,6 +418,7 @@ class DeviceSession:
                 t = self._seconds(j.t_ns)
                 gap = 2.5 * self.ina.cycle_s
                 self.ina_buffer.append_points(t, j.amps, gap)
+                self._integrate_ina(j.amps, t)
                 bad = ~np.isfinite(j.amps)
                 if bad.any():
                     self.ina_invalid += int(bad.sum())
@@ -304,32 +431,115 @@ class DeviceSession:
         elif isinstance(obj, Hello):
             self._apply_descriptor(obj.descriptor)
         elif isinstance(obj, Event):
-            if obj.kind == EventKind.STREAM:
-                self._log("Stream started" if obj.a else "Stream stopped")
-            elif obj.kind == EventKind.RANGE and obj.a < len(RANGE_NAMES):
-                self.range = RANGE_NAMES[obj.a]
-                self.range_history.append((float(self._seconds(obj.t_ns)), obj.a))
-                if not obj.value:  # auto switches are many; they show in the lane
-                    old = RANGE_NAMES[obj.b] if obj.b < len(RANGE_NAMES) else "?"
-                    self._log(f"Range {old} → {self.range}")
-            elif obj.kind == EventKind.DUT_POWER:
-                self.dut_on = bool(obj.a)
-                self.marks.append(Mark(float(self._seconds(obj.t_ns)), obj.kind, obj.a, obj.value))
-                self._log(f"DUT power {'on' if obj.a else 'off'}")
-            elif obj.kind == EventKind.FAULT:
-                self.marks.append(Mark(float(self._seconds(obj.t_ns)), obj.kind, obj.a, obj.value))
-                if obj.a == FaultCode.OVERCURRENT:
-                    self.dut_fault_mA = obj.value
-                    self._log(f"OVERCURRENT: {obj.value} mA, past the {self.dut_limit_mA} mA "
-                              "limit. DUT switched off; switch it on again when ready.")
-                else:
-                    self._log(f"Fault {obj.a}: {obj.value}")
-            else:
-                self._log(f"Event {obj.kind} a={obj.a} b={obj.b} value={obj.value}")
+            self._event(obj)
+        elif isinstance(obj, UartLine):
+            self._uart_line(obj)
         elif isinstance(obj, ErrorMsg):
             self._log(f"Device error {obj.code}: {obj.message}")
+            self._event_entry(None, "Device", f"Error {obj.code}: {obj.message}")
         elif ptype == PacketType.TIME_SYNC:
             pass  # clock alignment arrives with recording (milestone 7)
+
+    def _event(self, obj: Event) -> None:
+        t = float(self._seconds(obj.t_ns))
+        if obj.kind == EventKind.STREAM:
+            self._log("Stream started" if obj.a else "Stream stopped")
+            self._event_entry(t, "Stream", "started" if obj.a else "stopped")
+        elif obj.kind == EventKind.RANGE and obj.a < len(RANGE_NAMES):
+            self.range = RANGE_NAMES[obj.a]
+            self.range_history.append((t, obj.a))
+            old = RANGE_NAMES[obj.b] if obj.b < len(RANGE_NAMES) else "?"
+            how = "auto" if obj.value else "manual"
+            self._event_entry(t, "Range", f"{old} → {self.range} ({how})")
+            if not obj.value:  # auto switches are many; they show in the lane
+                self._log(f"Range {old} → {self.range}")
+        elif obj.kind == EventKind.DUT_POWER:
+            self.dut_on = bool(obj.a)
+            self.marks.append(Mark(t, obj.kind, obj.a, obj.value))
+            self._log(f"DUT power {'on' if obj.a else 'off'}")
+            self._event_entry(t, "Power", "DUT on" if obj.a else "DUT off")
+        elif obj.kind == EventKind.FAULT:
+            self.marks.append(Mark(t, obj.kind, obj.a, obj.value))
+            if obj.a == FaultCode.OVERCURRENT:
+                self.dut_fault_mA = obj.value
+                self._log(f"OVERCURRENT: {obj.value} mA, past the {self.dut_limit_mA} mA "
+                          "limit. DUT switched off; switch it on again when ready.")
+                self._event_entry(t, "Fault", f"overcurrent {obj.value} mA: DUT switched off")
+            else:
+                self._log(f"Fault {obj.a}: {obj.value}")
+                self._event_entry(t, "Fault", f"code {obj.a}, {obj.value}")
+        elif obj.kind == EventKind.MARKER and obj.a < MARKERS:
+            i, count = obj.a, obj.value
+            jump = count - self._marker_count[i]
+            if jump > 1:
+                self.marker_lost += jump - 1
+            self._marker_count[i] = count
+            self.marker_mask |= 1 << i
+            hist = self.marker_history[i]
+            if not hist or hist[-1][1] != obj.b or jump > 1:
+                hist.append((t, int(obj.b)))
+            if jump >= 1:
+                name = self.marker_names[i]
+                label = f"M{i}" if name == f"M{i}" else f"M{i} {name}"
+                self._event_entry(t, "Marker", f"{label} {'↑' if obj.b else '↓'}")
+        elif obj.kind == EventKind.LTC_TICK:
+            self.ltc_net = obj.value
+            self.ltc_ticks.append((t, obj.value))
+            per = self.ltc_C_per_tick or 0.0
+            what = "discharge" if obj.a else "charge"
+            sim = " (simulated)" if obj.b else ""
+            self._event_entry(t, "LTC4150", f"tick {obj.value} ({what}){sim}: "
+                                            f"{obj.value * per / 3.6:.4f} mAh")
+        else:
+            self._log(f"Event {obj.kind} a={obj.a} b={obj.b} value={obj.value}")
+
+    def _event_entry(self, t: float | None, kind: str, text: str) -> None:
+        if t is None:
+            t = self.buffer.latest(0)[0][-1] if len(self.buffer) else 0.0
+        self.events.append(EventEntry(float(t), kind, text))
+
+    def _uart_line(self, obj: UartLine) -> None:
+        t = float(self._seconds(obj.t_ns))
+        text = clean(obj.text)
+        level, message = split_level(text)
+        hits = self.rules.match(text)
+        if obj.flags & UartFlag.PARTIAL:
+            text += " …"
+            message += " …"
+        self.uart.append(UartEntry(t, obj.t_ns, level, text, obj.flags, hits, message))
+        for h in hits:
+            self.rule_hits.append((t, h.rule, h.detail))
+            self._event_entry(t, "Rule", f"{h.rule}: {h.detail}")
+
+    def acs_charge_over_ina_span(self) -> float:
+        """The ACS724's charge up to where the INA3221's has got to. INA data
+        arrives in blocks, up to ~50 ms after the ACS724's, so comparing the
+        two running totals directly would favour the ACS724."""
+        t = self.ina_charge_t
+        pts = list(self._acs_cum)
+        if t is None or not pts or t >= pts[-1][0]:
+            return self.acs_charge_C
+        k = bisect.bisect_left(pts, t, key=lambda p: p[0])
+        if k == 0:
+            return pts[0][1] * max(t, 0.0) / pts[0][0] if pts[0][0] > 0 else pts[0][1]
+        (ta, ca), (tb, cb) = pts[k - 1], pts[k]
+        return ca + (cb - ca) * (t - ta) / (tb - ta) if tb > ta else cb
+
+    def _integrate_ina(self, amps: np.ndarray, t: np.ndarray) -> None:
+        """INA3221 charge; a cycle that could not be used counts at the
+        previous reading."""
+        if not self.streaming or not len(amps):
+            return
+        self.ina_charge_t = float(t[-1]) + 0.5 * self.ina.cycle_s
+        a = np.asarray(amps, dtype=np.float64).copy()
+        bad = ~np.isfinite(a)
+        if bad.any():
+            # forward-fill from the last good value
+            idx = np.where(~bad, np.arange(len(a)), -1)
+            np.maximum.accumulate(idx, out=idx)
+            a = np.where(idx >= 0, a[np.maximum(idx, 0)], self._ina_last_A)
+        self._ina_last_A = float(a[-1])
+        self.ina_charge_C += float(a.sum()) * self.ina.cycle_s
 
     def _apply_descriptor(self, desc: dict) -> None:
         self.descriptor = desc

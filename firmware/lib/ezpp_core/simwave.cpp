@@ -1,5 +1,7 @@
 #include "simwave.h"
 
+#include <stdio.h>
+
 #include "ina3221.h"
 
 namespace ezpp {
@@ -74,6 +76,62 @@ uint16_t sim_acs_raw_for(float amps, uint32_t* rng) {
   if (counts < 0) counts = 0;
   if (counts > 4095) counts = 4095;
   return static_cast<uint16_t>(counts);
+}
+
+}  // namespace ezpp
+
+namespace ezpp {
+namespace {
+// BLE spikes: permille 119, 821, 951 (+3) → ms ×4. TX 216–446 ‰, RX 470–700 ‰.
+const SimActivity kActs[] = {
+    {476, kSimActMarker, 2, 1},          {488, kSimActMarker, 2, 0},
+    {720, kSimActLine, kSimLineWake, 0}, {800, kSimActLine, kSimLineSend, 0},
+    {864, kSimActMarker, 0, 1},          {864, kSimActLine, kSimLineStartTx, 0},
+    {1784, kSimActMarker, 0, 0},         {1784, kSimActLine, kSimLineTxDone, 0},
+    {1880, kSimActMarker, 1, 1},         {2796, kSimActLine, kSimLineRx, 0},
+    {2800, kSimActMarker, 1, 0},         {2804, kSimActLine, kSimLineSleep, 0},
+    {3284, kSimActMarker, 2, 1},         {3296, kSimActMarker, 2, 0},
+    {3804, kSimActMarker, 2, 1},         {3816, kSimActMarker, 2, 0},
+};
+}  // namespace
+
+size_t sim_activity_count() { return sizeof kActs / sizeof kActs[0]; }
+const SimActivity& sim_activity(size_t i) { return kActs[i]; }
+
+size_t sim_log_line(uint8_t which, uint64_t cycle, uint64_t uptime_ms, char* out, size_t cap) {
+  const uint32_t id = static_cast<uint32_t>(cycle) * 2654435761u ^ 0x3f2a9c11u;
+  const unsigned long s = static_cast<unsigned long>(uptime_ms / 1000);
+  char head[40];
+  snprintf(head, sizeof head, "%02lu:%02lu:%02lu %lu", (s / 3600) % 24, (s / 60) % 60, s % 60, s);
+  const unsigned long idl = id;
+  int n = 0;
+  switch (which) {
+    case kSimLineWake:
+      n = snprintf(out, cap, "DEBUG | %s [Power] Wake from light sleep (timer)", head);
+      break;
+    case kSimLineSend:
+      n = snprintf(out, cap, "DEBUG | %s [Router] Sending packet id=0x%08lx to=^all hop_lim=3", head, idl);
+      break;
+    case kSimLineStartTx:
+      n = snprintf(out, cap, "DEBUG | %s [RadioIf] Started Tx (id=0x%08lx len=48)", head, idl);
+      break;
+    case kSimLineTxDone:
+      n = snprintf(out, cap, "DEBUG | %s [RadioIf] Completed sending (id=0x%08lx)", head, idl);
+      break;
+    case kSimLineRx:
+      n = snprintf(out, cap,
+                   "INFO  | %s [RadioIf] Lora RX (id=0x%08lx from=!a3f2c1d0 hop_lim=2 rssi=-%lu)",
+                   head, static_cast<unsigned long>(id ^ 0x5a5a5a5au),
+                   static_cast<unsigned long>(90 + cycle % 15));
+      break;
+    case kSimLineSleep:
+      n = snprintf(out, cap, "DEBUG | %s [Power] Entering light sleep for 1916 ms", head);
+      break;
+    default:
+      n = snprintf(out, cap, "?");
+  }
+  if (n < 0) return 0;
+  return static_cast<size_t>(n) < cap ? static_cast<size_t>(n) : cap - 1;
 }
 
 }  // namespace ezpp
