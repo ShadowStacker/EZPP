@@ -29,6 +29,8 @@ volatile uint32_t g_acc_sum = 0, g_acc_n = 0;
 volatile int32_t g_trip16[2] = {INT32_MAX, INT32_MAX};
 volatile int32_t g_oc16 = INT32_MAX;
 volatile float g_zero16 = 16 * cfg::kAcsZeroCounts;
+volatile float g_cpa = cfg::kAcsCountsPerA;   // ACS724 counts per amp
+float g_eff_ohm[3] = {cfg::kInaShuntOhm[0], cfg::kInaShuntOhm[1], cfg::kInaShuntOhm[2]};
 volatile bool g_armed = false;
 
 inline uint32_t irq_save() {
@@ -78,7 +80,7 @@ void on_acs_sample(uint16_t raw) {
     return;
   }
   if (s >= g_oc16 && dut::on()) {
-    const float ma = (s - g_zero16) / (16 * cfg::kAcsCountsPerA) * 1000.0f;
+    const float ma = (s - g_zero16) / (16 * g_cpa) * 1000.0f;
     dut::trip_overcurrent(static_cast<int32_t>(ma));
   }
   if (g_armed) {
@@ -97,7 +99,7 @@ void on_ina_cycle(const InaRecord* recs, size_t n, int64_t t_ready) {
   g_acc_sum = g_acc_n = 0;
   irq_restore(pm);
 
-  const JoinResult j = join_cycle(recs, n, cfg::kInaShuntOhm);
+  const JoinResult j = join_cycle(recs, n, g_eff_ohm);
   // Only learn from steady current: a step inside the cycle would bias it.
   if (cnt && j.ok && !j.switching && g_prev_ok && fabsf(j.amps - g_prev_amps) < 1e-3f &&
       dut::on()) {
@@ -124,6 +126,16 @@ void on_ina_cycle(const InaRecord* recs, size_t n, int64_t t_ready) {
 }
 
 float acs_zero_counts() { return g_zero.zero_counts(); }
+
+void set_calibration(const ezpp::CalData& c) {
+  // Counts at the ADC: volts at the sensor · ⅔ divider · 4095 / 3.3 V.
+  constexpr float kCountsPerV = (2.0f / 3.0f) * 4095.0f / 3.3f;
+  g_zero.set_transfer(c.acs_zero_V * kCountsPerV, c.acs_sens_V_per_A * kCountsPerV);
+  g_cpa = c.acs_sens_V_per_A * kCountsPerV;
+  // A channel that reads `gain` too low behaves like a shunt `gain` times smaller.
+  for (int i = 0; i < 3; ++i) g_eff_ohm[i] = cfg::kInaShuntOhm[i] / c.ina_gain[i];
+  refresh_limits();
+}
 bool fast_path_armed() { return g_armed; }
 const AutoRangeConfig& config() { return g_cfg; }
 

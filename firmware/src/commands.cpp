@@ -2,8 +2,11 @@
 
 #include <Arduino.h>
 #include <stdio.h>
+#include <string.h>
 
 #include "acs_sampler.h"
+#include "cal_store.h"
+#include "calibration.h"
 #include "cmdline.h"
 #include "config.h"
 #include "device.h"
@@ -49,7 +52,18 @@ bool need_args(const ezpp::Command& c, size_t n) {
   return true;
 }
 
+// Text after the keyword, spaces kept (for CAL:NOTE).
+const char* rest_of_line(const char* raw) {
+  while (*raw == ' ') ++raw;
+  while (*raw && *raw != ' ') ++raw;
+  while (*raw == ' ') ++raw;
+  return raw;
+}
+
 void handle(char* line) {
+  char raw[ezpp::kMaxLine + 1];
+  strncpy(raw, line, sizeof raw - 1);
+  raw[sizeof raw - 1] = 0;
   const ezpp::Command c = ezpp::parse_command(line);
   const char* k = c.keyword;
   if (!*k) return;  // empty line: no reply
@@ -163,13 +177,76 @@ void handle(char* line) {
     snprintf(buf, sizeof buf, "1,%ld", static_cast<long>(dut::fault_milliamps()));
     ok(buf);
   } else if (keyword_is(k, "SIM:LOAD")) {
-    uint32_t v;
+    float v;
     if (!need_args(c, 1)) return;
-    if (!ezpp::parse_u32(c.args[0], &v) || v > 3000) return err(102, "load must be 0..3000 mA");
+    if (!ezpp::parse_float(c.args[0], &v) || v < 0 || v > 3000)
+      return err(102, "load must be 0..3000 mA");
     acs::set_sim_load_A(v * 1e-3f);
     ok();
+  } else if (keyword_is(k, "SIM:WAVE")) {
+    bool on;
+    if (!need_args(c, 1)) return;
+    if (!ezpp::parse_on_off(c.args[0], &on)) return err(102, "expected ON or OFF");
+    acs::set_sim_wave(on);
+    ok();
+  } else if (keyword_is(k, "SIM:WAVE?")) {
+    ok(acs::sim_wave() ? "1" : "0");
+  } else if (keyword_is(k, "CAL:GET?")) {
+    ezpp::cal_to_json(cal::get(), cal::source(), ezpp::cal_load_name(cal::load_result()), buf,
+                      sizeof buf);
+    ok(buf);
+  } else if (keyword_is(k, "CAL:INA")) {
+    uint32_t ch;
+    float g, o;
+    if (!need_args(c, 3)) return;
+    if (!ezpp::parse_u32(c.args[0], &ch) || ch < 1 || ch > 3) return err(102, "channel must be 1..3");
+    if (!ezpp::parse_float(c.args[1], &g) || !ezpp::cal_gain_ok(g))
+      return err(102, "gain must be 0.8..1.25");
+    if (!ezpp::parse_float(c.args[2], &o) || !ezpp::cal_offset_ok(o))
+      return err(102, "offset must be within +-0.05 A");
+    cal::edit().ina_gain[ch - 1] = g;
+    cal::edit().ina_offset_A[ch - 1] = o;
+    cal::changed();
+    ok();
+  } else if (keyword_is(k, "CAL:ACS")) {
+    float z, sv;
+    if (!need_args(c, 2)) return;
+    if (!ezpp::parse_float(c.args[0], &z) || !ezpp::parse_float(c.args[1], &sv) ||
+        !ezpp::cal_acs_ok(z, sv))
+      return err(102, "zero must be 2.3..2.7 V, sensitivity 0.3..0.5 V/A");
+    cal::edit().acs_zero_V = z;
+    cal::edit().acs_sens_V_per_A = sv;
+    cal::changed();
+    ok();
+  } else if (keyword_is(k, "CAL:VBUS")) {
+    float g;
+    if (!need_args(c, 1)) return;
+    if (!ezpp::parse_float(c.args[0], &g) || !ezpp::cal_vbus_gain_ok(g))
+      return err(102, "gain must be 0.9..1.1");
+    cal::edit().vbus_gain = g;
+    cal::changed();
+    ok();
+  } else if (keyword_is(k, "CAL:DATE")) {
+    uint32_t v;
+    if (!need_args(c, 1)) return;
+    if (!ezpp::parse_u32(c.args[0], &v)) return err(102, "expected seconds since 1970");
+    cal::edit().date_unix = v;
+    cal::changed();
+    ok();
+  } else if (keyword_is(k, "CAL:NOTE")) {
+    ezpp::cal_set_note(&cal::edit(), rest_of_line(raw));
+    cal::changed();
+    ok();
+  } else if (keyword_is(k, "CAL:DEFAULTS")) {
+    cal::defaults();
+    ok();
+  } else if (keyword_is(k, "CAL:SAVE")) {
+    // Writing flash stalls the CPU for milliseconds: samples would be lost.
+    if (stream::active()) return err(103, "stop the stream first");
+    cal::save() ? ok() : err(104, "EEPROM write did not verify");
   } else if (keyword_is(k, "SIM:LOAD?")) {
-    ok(static_cast<uint32_t>(lroundf(acs::sim_load_A() * 1000)));
+    snprintf(buf, sizeof buf, "%g", static_cast<double>(acs::sim_load_A() * 1000));
+    ok(buf);
   } else if (keyword_is(k, "INA?")) {
     snprintf(buf, sizeof buf, "%d,%lu,%lu", ina::present() ? 1 : 0,
              static_cast<unsigned long>(ina::missed_cycles()),
@@ -259,7 +336,7 @@ void handle(char* line) {
   } else if (keyword_is(k, "UART:LAST?")) {
     const char* last = dut_uart::last_line();
     *last ? ok(last) : ok();
-  } else if (keyword_is(k, "CAL:ZERO")) {
+  } else if (keyword_is(k, "TRIG") || keyword_is(k, "TRIG?")) {
     err(105, "not implemented yet");
   } else {
     err(101, "unknown command");

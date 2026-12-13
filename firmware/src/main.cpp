@@ -1,12 +1,14 @@
 // EZPP — Easy Power Profiler firmware for Teensy 4.0.
 // Milestones 1–5: command port, binary data stream, ACS724 fast path,
 // INA3221 precise path, range switching with auto-ranging, DUT power switch,
-// LTC4150 coulomb counter, marker inputs, DUT serial-log capture.
+// LTC4150 coulomb counter, marker inputs, DUT serial-log capture,
+// calibration in EEPROM.
 // Protocol: docs/spec.md
 
 #include <Arduino.h>
 
 #include "acs_sampler.h"
+#include "cal_store.h"
 #include "config.h"
 #include "commands.h"
 #include "dut_power.h"
@@ -27,6 +29,7 @@ void setup() {
   acs::begin();
   range::begin();
   ina::begin();  // no INA3221 fitted is fine: the ACS path still works
+  cal::begin();
   ltc::begin();
   markers::begin();
   dut_uart::begin();

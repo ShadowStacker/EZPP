@@ -11,6 +11,7 @@
 #include <stdint.h>
 
 #include "autorange.h"
+#include "calibration.h"
 #include "ina3221.h"
 
 namespace ranging {
@@ -19,6 +20,8 @@ void on_acs_sample(uint16_t raw);                // ADC interrupt
 void on_ina_cycle(const ezpp::InaRecord* recs, size_t n, int64_t t_ready);  // main loop
 void refresh_limits();                           // after DUT:LIMIT changes
 float acs_zero_counts();
+// ACS724 transfer and INA3221 gains from the calibration (cal_store).
+void set_calibration(const ezpp::CalData& c);
 bool fast_path_armed();
 const ezpp::AutoRangeConfig& config();
 }  // namespace ranging

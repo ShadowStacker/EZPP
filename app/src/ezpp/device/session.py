@@ -19,6 +19,7 @@ import numpy as np
 from ezpp import PROTO_VERSION
 from ezpp.core.acs import AcsConversion
 from ezpp.core.autorange import AutoRangeConfig
+from ezpp.core.calibration import Calibration, Probe
 from ezpp.core.ina import InaConversion
 from ezpp.core.livebuffer import LiveBuffer
 from ezpp.core.uartlog import DEFAULT_PRESET, RuleSet, UartEntry, clean, split_level
@@ -149,6 +150,9 @@ class DeviceSession:
         self._ina_last_A = 0.0
         # ACS724 running total after each block, to compare over the INA's span
         self._acs_cum: collections.deque[tuple[float, float]] = collections.deque(maxlen=4096)
+        # Milestone 6: the device's calibration, and a probe for the wizard
+        self.calibration = Calibration(source="none")
+        self._probe: Probe | None = None
         self.descriptor: dict = {}
         self.idn = ""
         self.status: Status | None = None
@@ -191,7 +195,9 @@ class DeviceSession:
                 "update the firmware or the app")
         self._apply_descriptor(json.loads(self.command("SYS:DESC?")))
         self._query_state()
+        self.load_calibration()
         self._log(f"Connected: {self.idn}")
+        self._log(f"Calibration: {self.calibration_summary()}")
         if self.ina_present:
             self._log(f"INA3221 found · range {self.range}")
         elif self._ina_sensor() is not None:
@@ -296,6 +302,58 @@ class DeviceSession:
     def set_dut_limit(self, milliamps: int) -> None:
         self.command(f"DUT:LIMIT {milliamps}")
         self.dut_limit_mA = milliamps
+
+    # ------------------------------------------------------------ calibration
+    def load_calibration(self) -> Calibration:
+        """Read the device's calibration (CAL:GET?) and apply it."""
+        try:
+            cal = Calibration.from_device(json.loads(self.command("CAL:GET?")))
+        except CommandError:          # firmware before 0.5.0
+            cal = Calibration(source="none")
+        self.calibration = cal
+        cal.apply(self.ina, self.conv)
+        self.conv.offset_A = 0.0      # a Zero made against the old transfer no longer fits
+        return cal
+
+    def save_calibration(self, cal: Calibration) -> Calibration:
+        """Write a calibration to the device's EEPROM. Not while streaming."""
+        problems = cal.problems()
+        if problems:
+            raise ValueError("; ".join(problems))
+        if not cal.date:
+            cal.date = int(time.time())
+        for line in cal.commands():
+            self.command(line)
+        self.command("CAL:SAVE")
+        saved = self.load_calibration()
+        self._log(f"Calibration saved to the device: {self.calibration_summary()}")
+        return saved
+
+    def restore_default_calibration(self) -> Calibration:
+        self.command("CAL:DEFAULTS")
+        self.command("CAL:SAVE")
+        self._log("Calibration reset to the nominal values")
+        return self.load_calibration()
+
+    def calibration_summary(self) -> str:
+        c = self.calibration
+        if c.source == "none":
+            return "not supported by this firmware (nominal values)"
+        if c.source == "default":
+            extra = f"; the EEPROM held {c.eeprom}" if c.eeprom not in ("", "ok", "blank") else ""
+            return f"none saved, using nominal values{extra}"
+        when = time.strftime("%Y-%m-%d", time.localtime(c.date)) if c.date else "undated"
+        note = f" · {c.note}" if c.note else ""
+        return f"{c.source} · {when}{note}"
+
+    def start_probe(self) -> Probe:
+        """Collect raw statistics for the calibration wizard until stop_probe()."""
+        self._probe = Probe(self.ina, self.conv)
+        return self._probe
+
+    def stop_probe(self):
+        p, self._probe = self._probe, None
+        return p.result() if p else None
 
     def set_uart(self, on: bool | None = None, baud: int | None = None) -> None:
         """DUT serial-log capture on or off, and its baud rate."""
@@ -404,6 +462,9 @@ class DeviceSession:
         if isinstance(obj, AcsBlock):
             amps = self.conv.to_amps(obj.samples, obj.supply_raw)
             t0 = float(self._seconds(obj.t0_ns))
+            probe = self._probe
+            if probe is not None:
+                probe.feed_acs(obj.samples, obj.supply_raw, t0)
             self.buffer.append_block(t0, obj.dt_ns * 1e-9, amps)
             if self.streaming:
                 self.acs_charge_C += float(np.nansum(amps)) * obj.dt_ns * 1e-9
@@ -413,6 +474,9 @@ class DeviceSession:
             self.acs_blocks += 1
             self.samples += len(amps)
         elif isinstance(obj, InaBlock):
+            probe = self._probe
+            if probe is not None:
+                probe.feed_ina(obj.records)
             j = self.ina.join(obj.times_ns(), obj.records)
             if len(j):
                 t = self._seconds(j.t_ns)
@@ -555,6 +619,7 @@ class DeviceSession:
             cap = int(min(MAX_LIVE_SAMPLES, max(100_000, rate * LIVE_SECONDS)))
             if cap != self.buffer.capacity:
                 self.buffer = LiveBuffer(cap)
+        self.calibration.apply(self.ina, self.conv)
 
     def _sensor(self, sensor_id: str) -> dict | None:
         for s in self.descriptor.get("sensors", []):

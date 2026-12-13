@@ -1,6 +1,6 @@
 # EZPP specification — protocol v1 and recording format v1
 
-Status: **draft 1** (milestones 1–5 implemented). This document is the contract
+Status: **draft 1** (milestones 1–6 implemented). This document is the contract
 between the firmware (`firmware/`) and the PC app (`app/`). Change it first,
 then the code. Any incompatible change bumps the protocol or format version.
 
@@ -204,8 +204,10 @@ with the same codes as the command port, e.g. `104 INA3221 I2C error (3 so far)`
 | `ACS:AVG?` | `OK <n>` | M2 | |
 | `SIM ON` / `SIM OFF` | `OK` | M2 | on-device synthetic waveform instead of the ADC; for testing without sensors |
 | `SIM?` | `OK 0` / `OK 1` | M2 | |
-| `SIM:LOAD <mA>` | `OK` | M4 | SIM mode only: adds a constant load to the waveform (0 … 3000), to try out auto-ranging and the overcurrent cut-off |
+| `SIM:LOAD <mA>` | `OK` | M4 | SIM mode only: adds a constant load to the waveform (0 … 3000, decimals allowed since M6), to try out auto-ranging and the overcurrent cut-off |
 | `SIM:LOAD?` | `OK <mA>` | M4 | |
+| `SIM:WAVE ON` / `OFF` | `OK` | M6 | SIM mode only: OFF leaves just the `SIM:LOAD` current (a "reference resistor", for trying the calibration); default ON |
+| `SIM:WAVE?` | `OK 0` / `OK 1` | M6 | |
 | `RANGE LOW` / `MID` / `HIGH` | `OK` | M3 | manual range (turns auto-ranging off); allowed while streaming; sends EVENT RANGE. Starts in HIGH |
 | `RANGE AUTO` | `OK` | M4 | auto-ranging (§3.1); needs the INA3221 (`ERR 103` without it) |
 | `RANGE?` | `OK LOW` / `MID` / `HIGH` | M3 | the range in use, also in auto mode |
@@ -233,7 +235,18 @@ with the same codes as the command port, e.g. `104 INA3221 I2C error (3 so far)`
 | `UART:BAUD <baud>` | `OK` | M5 | 300 … 3 000 000, default 115 200, 8N1; allowed while streaming |
 | `UART:BAUD?` | `OK <baud>` | M5 | |
 | `UART:LAST?` | `OK <line>` | M5 | the latest complete line (`OK` alone if none), for checking the wiring without streaming |
-| `CAL:…`, `TRIG:…` | | M6+ | reserved; currently `ERR 105` |
+| `CAL:GET?` | `OK <json>` | M6 | the calibration in use (§5) |
+| `CAL:INA <ch> <gain> <offset_A>` | `OK` | M6 | channel 1 … 3; gain 0.8 … 1.25, offset within ±0.05 A |
+| `CAL:ACS <zero_V> <sens_V_per_A>` | `OK` | M6 | 2.3 … 2.7 V, 0.3 … 0.5 V/A |
+| `CAL:VBUS <gain>` | `OK` | M6 | 0.9 … 1.1 |
+| `CAL:DATE <unix>` | `OK` | M6 | seconds since 1970 (the PC's clock; the device has none) |
+| `CAL:NOTE <text>` | `OK` | M6 | up to 31 printable ASCII characters, e.g. the meter used |
+| `CAL:DEFAULTS` | `OK` | M6 | nominal values (not saved until `CAL:SAVE`) |
+| `CAL:SAVE` | `OK` | M6 | writes the calibration to EEPROM and reads it back; not while streaming (`ERR 103`: the flash write stalls sampling); `ERR 104` if it does not verify |
+| `TRIG:…` | | M8 | reserved; currently `ERR 105` |
+
+The `CAL:` setters change the calibration in use at once (it becomes
+"unsaved"); a power cycle without `CAL:SAVE` brings back the saved one.
 
 ### 3.1 Auto-ranging (M4)
 
@@ -359,9 +372,72 @@ and since M5:
 
 ## 5. Calibration (M6)
 
-A gain and an offset per sensor per range, the ACS724 zero and sensitivity,
-the date and a CRC. Stored in the Teensy's EEPROM as a versioned struct,
-read by the app on connect (`CAL:GET?`), and copied into every recording.
+The device keeps sending **raw** values; the calibration lives in its EEPROM,
+the app reads it on connect (`CAL:GET?`), applies it, and copies it into every
+recording, so a recording can be reprocessed with a better calibration later.
+The firmware uses it only for its own decisions: the ACS724 transfer sets the
+fast path's trip levels and the overcurrent cut-off, and the INA3221 gains
+the auto-ranging decisions.
+
+**Model** (all applied after the conversions in §4):
+
+```
+INA3221 channel ch:  amps  = gain[ch] · raw_amps − offset_A[ch]     raw_amps = shunt_raw · shunt_lsb_V / shunt_ohm
+ACS724:              zero_V and sens_V_per_A replace the descriptor's nominal values (at a 5 V supply)
+DUT voltage:         volts = vbus_gain · bus_raw · bus_lsb_V
+```
+
+The offsets include the INA3221's own input current (its bus inputs draw a
+few µA from the measured path), so they hold for the supply voltage they were
+measured at. The app's **Zero** button still works on top, for the ACS724's
+drift with temperature.
+
+**`CAL:GET?`** returns one line of JSON:
+
+```json
+{"version":1,"source":"eeprom","eeprom":"ok","date":1765584000,"note":"Fluke 87V",
+ "ina":[{"ch":1,"gain":0.99668,"offset_A":0.000389},{"ch":2,"gain":0.99297,"offset_A":-4.24e-05},
+        {"ch":3,"gain":1.0045,"offset_A":3.79e-06}],
+ "acs":{"zero_V":2.4974,"sens_V_per_A":0.4028},"vbus_gain":1.004}
+```
+
+`source` is `eeprom` (as saved), `default` (nominal values: nothing valid was
+saved) or `unsaved` (changed since). `eeprom` says what power-up found there:
+`ok`, `blank`, `bad CRC`, `unknown version`, `bad magic` or
+`implausible values`.
+
+**EEPROM record** (address 0, 82 bytes, little-endian):
+
+| Offset | Type | Field |
+|---|---|---|
+| 0 | u32 | magic `0x4C435A45` ("EZCL") |
+| 4 | u16 | version, 1 |
+| 6 | u16 | size, 82 |
+| 8 | u32 | date (seconds since 1970) |
+| 12 | f32 × 3 | INA3221 gain, CH1 … CH3 |
+| 24 | f32 × 3 | INA3221 offset_A, CH1 … CH3 |
+| 36 | f32 | ACS724 zero_V |
+| 40 | f32 | ACS724 sens_V_per_A |
+| 44 | f32 | vbus_gain |
+| 48 | char × 32 | note, NUL-terminated |
+| 80 | u16 | CRC-16/CCITT-FALSE of bytes 0 … 79 |
+
+A record that fails any check (magic, version, size, CRC, the plausible ranges
+of the `CAL:` commands) is ignored and the nominal values are used.
+
+**Procedure** (the app's calibration wizard; a multimeter in series with a
+resistor load is the reference):
+
+1. *Zero*: DUT switched off, LOW range (every shunt in circuit): 5 s of every
+   channel's reading at 0 A, the ACS724's zero, optionally the supply voltage
+   from the multimeter (bus gain).
+2. *LOW*, 3. *MID*, 4. *HIGH*: the range locked, a few loads; each point pairs
+   the multimeter reading with a 2 s raw average. The range's channel gain is
+   a least-squares fit through the zero point: `ref = gain · (raw − raw₀)`,
+   and `offset_A = gain · raw₀`.
+5. *ACS724*: a straight line through the zero and every point: zero and
+   sensitivity.
+6. *Review* and `CAL:SAVE`. Steps that were skipped keep their values.
 
 ## 6. Recording format (`.h5`, format v1)
 
@@ -370,7 +446,7 @@ are numpy names (`int64` = 8-byte signed, `uint8` = 1-byte unsigned).
 
 ```
 /                 attrs: format="ezpp", format_version="1.0", app_version, created (ISO 8601)
-/meta             attrs: descriptor (JSON), calibration (JSON), settings (JSON), dut_name, notes
+/meta             attrs: descriptor (JSON), calibration (JSON, the CAL:GET? layout), settings (JSON), dut_name, notes
 /acs/raw          uint16[N]          chunked (1 M samples), compressed
 /acs/segments     table: first_sample uint64, t0_ns int64, dt_ns uint32  — one row per unbroken run
 /ina/samples      table: t_ns int64, ch uint8, range uint8, flags uint8, cycle uint8, shunt int16, bus int16

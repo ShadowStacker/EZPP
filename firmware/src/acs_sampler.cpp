@@ -21,6 +21,7 @@ volatile uint32_t g_overruns = 0;
 volatile uint16_t g_supply = 0xFFFF;
 volatile bool g_sim = false;
 volatile float g_sim_load_A = 0;
+volatile bool g_sim_wave = true;
 volatile bool g_running = false;
 uint32_t g_rate = cfg::kAcsRateDefault;
 float g_dt_s = 1e-5f;
@@ -31,7 +32,8 @@ void adc_isr() {
   uint16_t v = static_cast<uint16_t>(g_adc.adc0->readSingle());
   const uint64_t idx = g_index;
   if (g_sim) {
-    const float amps = dut::on() ? ezpp::sim_current_at(idx, g_rate) + g_sim_load_A : 0.0f;
+    const float wave = g_sim_wave ? ezpp::sim_current_at(idx, g_rate) : 0.0f;
+    const float amps = dut::on() ? wave + g_sim_load_A : 0.0f;
     v = ezpp::sim_acs_raw_for(amps, &g_sim_rng);
     if (ltc::sim_add(amps, g_dt_s)) ltc::sim_tick(g_start_ns + timebase::ticks_to_ns(idx, g_rate));
   }
@@ -117,6 +119,8 @@ uint32_t overruns() { return g_overruns; }
 uint16_t last_supply_raw() { return g_supply; }
 void set_sim_load_A(float amps) { g_sim_load_A = amps; }
 float sim_load_A() { return g_sim_load_A; }
+void set_sim_wave(bool on) { g_sim_wave = on; }
+bool sim_wave() { return g_sim_wave; }
 
 void poll_supply() {
   if (g_sim) {

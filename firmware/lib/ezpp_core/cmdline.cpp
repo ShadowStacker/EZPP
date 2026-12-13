@@ -1,5 +1,8 @@
 #include "cmdline.h"
 
+#include <math.h>
+#include <stdlib.h>
+
 #include <ctype.h>
 
 namespace ezpp {
@@ -54,6 +57,15 @@ bool parse_u32(const char* s, uint32_t* out) {
     if (v > 0xFFFFFFFFull) return false;
   }
   *out = static_cast<uint32_t>(v);
+  return true;
+}
+
+bool parse_float(const char* s, float* out) {
+  if (!s || !*s) return false;
+  char* end = nullptr;
+  const double v = strtod(s, &end);
+  if (!end || *end || !isfinite(v) || v > 3.4e38 || v < -3.4e38) return false;
+  *out = static_cast<float>(v);
   return true;
 }
 

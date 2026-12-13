@@ -34,5 +34,8 @@ uint16_t last_supply_raw();
 // SIM mode only: an extra constant load added to the simulated waveform
 // (to try out auto-ranging and the overcurrent cut-off without hardware).
 void set_sim_load_A(float amps);
+// SIM:WAVE OFF: only the constant load, no node waveform (for calibrating).
+void set_sim_wave(bool on);
+bool sim_wave();
 float sim_load_A();
 }  // namespace acs

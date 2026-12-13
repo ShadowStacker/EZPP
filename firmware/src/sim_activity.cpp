@@ -1,5 +1,6 @@
 #include "sim_activity.h"
 
+#include "acs_sampler.h"
 #include "dut_power.h"
 #include "dut_uart.h"
 #include "markers.h"
@@ -35,7 +36,8 @@ void service() {
     const int64_t t = next_ns();
     if (t > now) break;
     const ezpp::SimActivity& a = ezpp::sim_activity(g_idx);
-    const bool powered = dut::on();  // a switched-off node does nothing
+    // A switched-off node does nothing; with SIM:WAVE OFF there is no node.
+    const bool powered = dut::on() && acs::sim_wave();
     if (a.kind == ezpp::kSimActMarker) {
       markers::sim_edge(a.arg, powered ? a.level : 0, t);
     } else if (powered) {

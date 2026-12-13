@@ -59,6 +59,13 @@ class AcsZeroTracker {
   AcsZeroTracker(float nominal_zero_counts, float counts_per_A)
       : nominal_(nominal_zero_counts), cpa_(counts_per_A) { reset(); }
   void reset();
+  // New nominal transfer (from the calibration); starts learning again.
+  void set_transfer(float nominal_zero_counts, float counts_per_A) {
+    nominal_ = nominal_zero_counts;
+    cpa_ = counts_per_A;
+    reset();
+  }
+  float counts_per_A() const { return cpa_; }
   // Mean ACS724 counts over one INA3221 cycle and the precise current then.
   // Call only when the current was steady over the cycle.
   void update(float acs_mean_counts, float precise_A);

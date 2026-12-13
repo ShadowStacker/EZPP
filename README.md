@@ -4,15 +4,15 @@ A low-cost current and power profiler for battery-powered devices (built for
 nRF52 and ESP32 LoRa mesh nodes), made from inexpensive modules around a
 **Teensy 4.0**, with a Windows app for control, live view and analysis.
 
-> **Status: milestones 1–5.** The firmware streams the ACS724 fast path and
+> **Status: milestones 1–6.** The firmware streams the ACS724 fast path and
 > the INA3221 precise path over USB, switches ranges by itself (auto-ranging)
-> or on command, controls the DUT's power with an overcurrent cut-off, and
-> time-stamps what the DUT does: its serial log, four marker inputs and the
-> LTC4150 coulomb counter. The app shows both traces live, joins the three
-> shunt ranges into one accurate trace, lines the DUT's log up with the
-> current (UART rules turn log lines into events), and cross-checks the charge
-> three ways. Calibration, recording and the rest are next (see
-> [Roadmap](#roadmap)).
+> or on command, controls the DUT's power with an overcurrent cut-off,
+> time-stamps what the DUT does (its serial log, four marker inputs, the
+> LTC4150 coulomb counter) and keeps a calibration in its EEPROM. The app
+> shows both traces live, joins the three shunt ranges into one accurate
+> trace, lines the DUT's log up with the current (UART rules turn log lines
+> into events), cross-checks the charge three ways, and has a calibration
+> wizard. Recording and the rest are next (see [Roadmap](#roadmap)).
 
 ## Repository layout
 
@@ -133,7 +133,7 @@ binary data stream. You can talk to the command port with any serial terminal
 (e.g. `pio device monitor`):
 
 ```
-*IDN?            → OK EZPP,teensy40,13024871,0.4.0
+*IDN?            → OK EZPP,teensy40,13024871,0.5.0
 INA?             → OK 1,0,0          (1 = INA3221 found)
 INA:READ?        → OK 1.240,0.880,0.000,4.976,4.968,4.960
                    (shunt mV on CH1–CH3, then bus volts: handy for checking wiring)
@@ -147,6 +147,7 @@ UART ON          → OK      (capture the DUT's serial log)
 UART:LAST?       → OK DEBUG | 00:00:19 19 [RadioIf] Started Tx (id=0x3f2a9c11 len=48)
 MARK:EN 3        → OK      (use marker inputs M0 and M1)
 LTC?             → OK 2,2,0
+CAL:GET?         → OK {"version":1,"source":"eeprom",...}   (the calibration, see the wizard below)
 STREAM START     → OK
 ```
 
@@ -198,9 +199,21 @@ ezpp --sim                    # start straight away with the built-in simulator
   Meshtastic-style log and drives M0 (transmit), M1 (receive) and M2 (BLE
   spikes), so all of this can be tried without hardware.
 - The app remembers the rules, marker names and capture settings.
+- **Calibrate…:** a six-step wizard. You need a multimeter and a few
+  resistors (0.1 % if you can; e.g. 1 kΩ, 390 Ω, 100 Ω, 47 Ω, 22 Ω 1 W at
+  3.3 V). Step 1 measures every channel's offset with the DUT switched off;
+  steps 2–4 lock the LOW, MID and HIGH ranges while you type in what the
+  multimeter (in series with a resistor) shows, and fit each shunt's gain;
+  step 5 fits the ACS724 from the same points; step 6 saves to the device's
+  EEPROM. Skipped steps keep their values. The device still sends raw
+  readings: the app applies the calibration, so recordings can be
+  reprocessed. The status bar shows its date ("uncalibrated" until then).
+  The simulator is deliberately 0.3–0.7 % off and has a "Simulator: load"
+  box in the wizard, so you can try it without hardware.
 - **Zero:** removes the ACS724's offset. With an INA3221 it lines the ACS724
   up with the INA3221, so the device under test can stay on; without one,
-  switch the device off first. Full calibration arrives in milestone 6.
+  switch the device off first. Use it for the ACS724's drift; the wizard
+  does the full calibration.
 
 Run the tests with `pytest app`.
 
@@ -213,7 +226,7 @@ Run the tests with `pytest app`.
 | 3 | INA3221 driver + INA packets, manual ranges | Conversion, range joining, INA trace | ✅ |
 | 4 | Auto-ranging, DUT power switch, overcurrent cut-off | Range lane, invalid-sample marking, DUT controls | ✅ |
 | 5 | LTC4150, markers, DUT serial-log capture | Events, serial-log pane, rules | ✅ |
-| 6 | Calibration in EEPROM | Calibration wizard | |
+| 6 | Calibration in EEPROM | Calibration wizard | ✅ |
 | 7 | | `.h5` recording, reopening, fast zoom | |
 | 8 | Triggers on the device | Fusion, states, capture modes | |
 | 9 | | Export, Compare, Windows `.exe` | |

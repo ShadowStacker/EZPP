@@ -36,6 +36,8 @@ Command parse_command(char* line);
 bool keyword_is(const char* keyword, const char* upper_literal);
 // Parses an unsigned decimal; returns false on junk or overflow.
 bool parse_u32(const char* s, uint32_t* out);
+// Parses a decimal number such as -1.5, 2.5e-3; false on junk, inf or NaN.
+bool parse_float(const char* s, float* out);
 // Accepts ON/OFF/1/0. Returns false otherwise.
 bool parse_on_off(const char* s, bool* out);
 
