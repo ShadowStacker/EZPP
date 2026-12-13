@@ -33,11 +33,22 @@ constexpr uint16_t kInaBlockCycles      = 32;     // cycles per INA_BLOCK packet
 constexpr uint32_t kInaBlockMaxAgeMs    = 50;     // …or sooner, so the view stays live
 constexpr uint32_t kRangeSettleUs       = 100;    // after a switch, data is flagged
 
+// ACS724 nominal transfer in ADC counts: (2.5 V + 0.4 V/A · I) · ⅔ · 4095 / 3.3 V.
+// The zero is tracked against the INA3221 while streaming.
+constexpr float kAcsZeroCounts = 2.5f * (2.0f / 3.0f) * 4095.0f / 3.3f;   // ≈ 2068
+constexpr float kAcsCountsPerA = 0.4f * (2.0f / 3.0f) * 4095.0f / 3.3f;   // ≈ 331
+
+// DUT power switch (P-FET, last in the current path): pin high = DUT on.
+constexpr uint8_t  kPinDutPower = 6;
+constexpr uint32_t kDutLimitDefaultMa = 1000;   // overcurrent cut-off
+constexpr uint32_t kDutLimitMinMa = 50;
+constexpr uint32_t kDutLimitMaxMa = 3000;
+constexpr uint32_t kDutCycleDefaultMs = 1000;
+
 // Reserved for later milestones (documented here so nothing else grabs them):
 //   0/1   Serial1 RX/TX   DUT UART capture            (M5)
 //   2/3   LTC4150 INT/POL                             (M5)
-//   6     DUT power switch                            (M4)
-//   7     INA3221 CRITICAL alert                      (M4, fast up-ranging)
+//   7     INA3221 CRITICAL alert (not needed: the ACS724 trips faster)
 //   8/9   trigger out / in                            (M8)
 //   10-13 SPI, reserved for INA229 / fast ADC
 //   16/17 Wire1, reserved for INA228

@@ -22,6 +22,7 @@ class CurrentPlot(pg.PlotWidget):
             ax.setPen(pg.mkPen(theme.BORDER))
             ax.setTextPen(pg.mkPen(theme.MUTED))
         pi.setMenuEnabled(False)
+        pi.getAxis("left").setWidth(64)  # same as the range lane, so the times line up
         self.setMouseEnabled(x=False, y=True)
 
         amber = pg.mkColor(theme.AMBER)

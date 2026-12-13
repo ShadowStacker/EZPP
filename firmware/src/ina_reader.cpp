@@ -3,9 +3,14 @@
 #include <Arduino.h>
 #include <Wire.h>
 
+#include "acs_sampler.h"
 #include "config.h"
+#include "dut_power.h"
+#include "device.h"
 #include "range.h"
+#include "ranging.h"
 #include "simwave.h"
+#include "stream.h"
 #include "timebase.h"
 
 namespace ina {
@@ -37,6 +42,8 @@ int64_t g_expect = 0;        // when the next ready flag is due
 uint8_t g_cycle_no = 0;
 uint32_t g_missed = 0;
 uint32_t g_i2c_errors = 0;
+uint32_t g_errors_reported = 0;
+uint32_t g_last_error_report_ms = 0;
 
 // Simulation
 int64_t g_origin = 0;
@@ -113,8 +120,9 @@ void emit_cycle(int64_t t_ready, int64_t cycle_ns, const int16_t shunt[3], const
   const int64_t start = t_ready - cycle_ns;
   const bool switched = range::last_switch_ns() + cfg::kRangeSettleUs * 1000 > start;
   const uint8_t rng = range::current();
+  InaRecord cyc[kChannels];
   for (uint8_t i = 0; i < kChannels; ++i) {
-    InaRecord r;
+    InaRecord& r = cyc[i];
     r.t_ns = start + static_cast<int64_t>(tm.center_ns(i + 1)) * cycle_ns / g_cycle_nominal;
     r.channel = static_cast<uint8_t>(i + 1);
     r.range = rng;
@@ -130,10 +138,24 @@ void emit_cycle(int64_t t_ready, int64_t cycle_ns, const int16_t shunt[3], const
     push(r);
   }
   ++g_cycle_no;
+  ranging::on_ina_cycle(cyc, kChannels, t_ready);
   memcpy(g_last_shunt, shunt, sizeof g_last_shunt);
   memcpy(g_last_bus, bus, sizeof g_last_bus);
   g_have_last = true;
   if (g_fill_n + kChannels > kBlockRecords) finish_block();
+}
+
+// Tells the PC about I2C trouble with an ERROR packet, at most once a second.
+void report_i2c_errors() {
+  if (g_i2c_errors == g_errors_reported) return;
+  const uint32_t ms = millis();
+  if (g_errors_reported && ms - g_last_error_report_ms < 1000) return;
+  char msg[64];
+  snprintf(msg, sizeof msg, "INA3221 I2C error (%lu so far)",
+           static_cast<unsigned long>(g_i2c_errors));
+  stream::error(104, msg);
+  g_errors_reported = g_i2c_errors;
+  g_last_error_report_ms = ms;
 }
 
 // ------------------------------------------------------------ simulation
@@ -141,7 +163,8 @@ float sim_amps_at(int64_t t_ns) {
   const int64_t cycle = static_cast<int64_t>(kSimCycleMs) * 1000000;
   int64_t rel = (t_ns - g_origin) % cycle;
   if (rel < 0) rel += cycle;
-  return sim_current_A(static_cast<uint32_t>(rel * 1000 / cycle));
+  if (!dut::on()) return 0.0f;
+  return sim_current_A(static_cast<uint32_t>(rel * 1000 / cycle)) + acs::sim_load_A();
 }
 
 void sim_service(int64_t now) {
@@ -270,7 +293,7 @@ void start(bool simulate, int64_t origin_ns) {
   g_last_ready = g_last_not_ready = -1;
   g_fill_n = g_ready_n = 0;
   g_cycle_no = 0;
-  g_missed = g_i2c_errors = 0;
+  g_missed = g_i2c_errors = g_errors_reported = 0;
   const int64_t now = timebase::now_ns();
   if (simulate) {
     g_sim_next = now + g_cycle_nominal;
@@ -297,6 +320,7 @@ void service() {
     sim_service(now);
   } else {
     hw_service(now);
+    report_i2c_errors();
   }
 }
 
@@ -312,6 +336,11 @@ bool read_now(int16_t shunt[3], int16_t bus[3]) {
   if (g_running && g_have_last) {
     memcpy(shunt, g_last_shunt, sizeof g_last_shunt);
     memcpy(bus, g_last_bus, sizeof g_last_bus);
+    return true;
+  }
+  if (device::settings().sim) {  // a one-off simulated reading at the current time
+    const float amps = sim_amps_at(timebase::now_ns());
+    sim_ina(g_model, amps, range::current(), &g_rng, shunt, bus);
     return true;
   }
   if (!g_present) return false;

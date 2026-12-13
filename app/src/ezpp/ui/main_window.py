@@ -1,4 +1,4 @@
-"""Main window — milestones 1–3: connect, stream, view both current paths, pick the range."""
+"""Main window — milestones 1–4: connect, stream, view both current paths, ranges, DUT power."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ from ezpp.device.transport import DeviceInfo, SerialTransport, find_devices
 from ezpp.protocol import RANGE_NAMES
 
 from . import theme
+from .lane import RangeLane
 from .plot import CurrentPlot
 
 RATES = [10_000, 50_000, 100_000, 200_000]
@@ -107,11 +108,19 @@ class MainWindow(QMainWindow):
             "Remove the ACS724's offset: lines it up with the INA3221 if present,\n"
             "otherwise treats the last second as 0 A (DUT off).")
         self.range_box = QComboBox()
+        self.range_box.setMinimumWidth(150)
+        self.range_box.addItem("Range AUTO", "AUTO")
         for name in RANGE_NAMES:
             self.range_box.addItem(f"Range {name}", name)
         self.range_box.setToolTip(
+            "AUTO: switches by itself while streaming (needs the INA3221)\n"
             "LOW: 10 Ω shunt, best below ~6 mA\nMID: 1 Ω shunt, up to ~100 mA\n"
-            "HIGH: 0.1 Ω shunt, up to ~1 A, lowest voltage drop\nAuto-ranging arrives in milestone 4.")
+            "HIGH: 0.1 Ω shunt, up to ~1 A, lowest voltage drop")
+        self.dut_btn = QPushButton("DUT on")
+        self.dut_btn.setObjectName("dutOn")
+        self.dut_btn.setToolTip("Power switch for the device under test")
+        self.cycle_btn = QPushButton("Power cycle")
+        self.cycle_btn.setToolTip("Switch the DUT off for 1 s, then on again")
         self.window_box = QComboBox()
         for w in WINDOWS:
             self.window_box.addItem(f"Window {w:g} s", w)
@@ -124,6 +133,9 @@ class MainWindow(QMainWindow):
             tb.addWidget(w)
         tb.addSeparator()
         tb.addWidget(self.range_box)
+        tb.addSeparator()
+        tb.addWidget(self.dut_btn)
+        tb.addWidget(self.cycle_btn)
         spacer = QWidget()
         spacer.setObjectName("spacer")
         spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
@@ -137,6 +149,8 @@ class MainWindow(QMainWindow):
         self.devsim_chk.toggled.connect(self._devsim_changed)
         self.zero_btn.clicked.connect(self._zero)
         self.range_box.currentIndexChanged.connect(self._range_changed)
+        self.dut_btn.clicked.connect(self._toggle_dut)
+        self.cycle_btn.clicked.connect(self._power_cycle)
 
         central = QWidget()
         root = QVBoxLayout(central)
@@ -147,8 +161,11 @@ class MainWindow(QMainWindow):
         plot_frame.setObjectName("card")
         pl = QVBoxLayout(plot_frame)
         pl.setContentsMargins(8, 8, 8, 8)
+        pl.setSpacing(0)
         self.plot = CurrentPlot()
+        self.lane = RangeLane()
         pl.addWidget(self.plot)
+        pl.addWidget(self.lane)
         root.addWidget(plot_frame, stretch=1)
 
         cards = QHBoxLayout()
@@ -204,7 +221,7 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Could not connect", str(e))
             return False
         self.session = session
-        self._show_range(session.range)
+        self._show_range(session)
         rate = session.rate_hz
         if rate in RATES:
             self.rate_box.blockSignals(True)
@@ -248,19 +265,57 @@ class MainWindow(QMainWindow):
 
     def _range_changed(self) -> None:
         s = self.session
-        name = self.range_box.currentData()
-        if s and name != s.range:
+        if not s:
+            return
+        try:
+            s.set_range(self.range_box.currentData())
+        except (CommandError, TimeoutError) as e:
+            self._append_log(f"Error: {e}")
+        self._show_range(s)
+
+    def _show_range(self, s: DeviceSession | None) -> None:
+        """Select the session's mode in the box; in AUTO, show the range in use."""
+        if not s:
+            return
+        want = "AUTO" if s.range_auto else s.range
+        idx = self.range_box.findData(want)
+        auto_text = f"Range AUTO · {s.range}" if s.range_auto and s.range else "Range AUTO"
+        self.range_box.blockSignals(True)
+        if idx >= 0 and self.range_box.currentIndex() != idx:
+            self.range_box.setCurrentIndex(idx)
+        if self.range_box.itemText(0) != auto_text:
+            self.range_box.setItemText(0, auto_text)
+        self.range_box.blockSignals(False)
+
+    def _toggle_dut(self) -> None:
+        s = self.session
+        if s and s.dut_on is not None:
             try:
-                s.set_range(name)
+                s.set_dut_power(not s.dut_on)
             except (CommandError, TimeoutError) as e:
                 self._append_log(f"Error: {e}")
-                self._show_range(s.range)
+            self._show_dut(s)
 
-    def _show_range(self, name: str | None) -> None:
-        if name in RANGE_NAMES and self.range_box.currentData() != name:
-            self.range_box.blockSignals(True)
-            self.range_box.setCurrentIndex(RANGE_NAMES.index(name))
-            self.range_box.blockSignals(False)
+    def _power_cycle(self) -> None:
+        if self.session:
+            try:
+                self.session.power_cycle(1000)
+            except (CommandError, TimeoutError) as e:
+                self._append_log(f"Error: {e}")
+            self._show_dut(self.session)
+
+    def _show_dut(self, s: DeviceSession | None) -> None:
+        on = bool(s and s.dut_on)
+        fault = s.dut_fault_mA if s else None
+        if fault is not None and not on:
+            text, name = "DUT off · fault", "dutFault"
+        else:
+            text, name = ("DUT on", "dutOn") if on else ("DUT off", "dutOff")
+        if self.dut_btn.text() != text:
+            self.dut_btn.setText(text)
+            self.dut_btn.setObjectName(name)
+            self.dut_btn.style().unpolish(self.dut_btn)
+            self.dut_btn.style().polish(self.dut_btn)
 
     def _zero(self) -> None:
         if self.session:
@@ -283,6 +338,10 @@ class MainWindow(QMainWindow):
         self.devsim_chk.setEnabled(connected and not streaming and not is_sim_device)
         self.zero_btn.setEnabled(streaming)
         self.range_box.setEnabled(bool(s and s.range))
+        has_dut = bool(s and s.dut_on is not None)
+        self.dut_btn.setEnabled(has_dut)
+        self.cycle_btn.setEnabled(has_dut)
+        self._show_dut(s)
         if s:
             parts = (s.idn.split(",") + ["", "", "", ""])[:4]
             self.st_conn.setText(f"● {parts[1]} {parts[2]} · fw {parts[3]}")
@@ -311,7 +370,12 @@ class MainWindow(QMainWindow):
         w = s.buffer.window(seconds, bins)
         self.plot.update_window(w, seconds)
         self.plot.update_ina(s.ina_buffer.window(seconds, bins) if len(s.ina_buffer) else None)
-        self._show_range(s.range)
+        if w is not None:
+            self.lane.update_lane(s, w.t_end - seconds, w.t_end)
+        else:
+            self.lane.clear_lane()
+        self._show_range(s)
+        self._show_dut(s)
         self._update_cards(s, seconds)
 
         d = s.decoder.stats
@@ -319,7 +383,8 @@ class MainWindow(QMainWindow):
         self.st_rate.setText(f"ACS {s.rate_hz / 1000:g} kSPS{supply} · {s.data_rate_Bps() / 1e3:.0f} kB/s")
         if s.ina_present:
             missed = s.status.ina_missed if s.status else 0
-            self.st_ina.setText(f"INA {1 / s.ina.cycle_s:.0f}/s · missed {missed}")
+            self.st_ina.setText(
+                f"INA {1 / s.ina.cycle_s:.0f}/s · missed {missed} · unusable {s.ina_invalid}")
             self.st_ina.setStyleSheet(f"color: {theme.RED if missed else theme.MUTED};")
         else:
             self.st_ina.setText("INA3221 not found" if s.descriptor else "")

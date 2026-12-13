@@ -7,10 +7,12 @@
 #include "cmdline.h"
 #include "config.h"
 #include "device.h"
+#include "dut_power.h"
 #include "ina3221.h"
 #include "ina_reader.h"
 #include "protocol.h"
 #include "range.h"
+#include "ranging.h"
 #include "stream.h"
 
 namespace commands {
@@ -49,7 +51,7 @@ void handle(char* line) {
   const char* k = c.keyword;
   if (!*k) return;  // empty line: no reply
   auto& s = device::settings();
-  char buf[1100];
+  char buf[1600];
 
   if (keyword_is(k, "*IDN?")) {
     snprintf(buf, sizeof buf, "EZPP,%s,%s,%s", device::board(), device::serial_number(),
@@ -113,12 +115,58 @@ void handle(char* line) {
   } else if (keyword_is(k, "RANGE")) {
     ezpp::Range r;
     if (!need_args(c, 1)) return;
-    if (keyword_is(c.args[0], "AUTO")) return err(105, "auto-ranging arrives in milestone 4");
-    if (!ezpp::parse_range(c.args[0], &r)) return err(102, "expected LOW, MID or HIGH");
-    range::set(r);
+    if (keyword_is(c.args[0], "AUTO")) {
+      if (!ina::present() && !s.sim) return err(103, "auto-ranging needs the INA3221");
+      range::set_auto(true);
+    } else if (ezpp::parse_range(c.args[0], &r)) {
+      range::set(r);  // manual: auto-ranging off
+    } else {
+      return err(102, "expected AUTO, LOW, MID or HIGH");
+    }
+    ranging::refresh_limits();
     ok();
   } else if (keyword_is(k, "RANGE?")) {
     ok(ezpp::range_name(range::current()));
+  } else if (keyword_is(k, "RANGE:AUTO?")) {
+    ok(range::is_auto() ? "1" : "0");
+  } else if (keyword_is(k, "DUT:PWR")) {
+    uint32_t ms = cfg::kDutCycleDefaultMs;
+    bool on;
+    if (!need_args(c, 1)) return;
+    if (keyword_is(c.args[0], "CYCLE")) {
+      if (c.argc > 1 && (!ezpp::parse_u32(c.args[1], &ms) || ms < 10 || ms > 60000))
+        return err(102, "off time must be 10..60000 ms");
+      dut::cycle(ms);
+    } else if (ezpp::parse_on_off(c.args[0], &on)) {
+      dut::set(on);
+    } else {
+      return err(102, "expected ON, OFF or CYCLE");
+    }
+    ok();
+  } else if (keyword_is(k, "DUT:PWR?")) {
+    ok(dut::on() ? "1" : "0");
+  } else if (keyword_is(k, "DUT:LIMIT")) {
+    uint32_t v;
+    if (!need_args(c, 1)) return;
+    if (!ezpp::parse_u32(c.args[0], &v) || v < cfg::kDutLimitMinMa || v > cfg::kDutLimitMaxMa)
+      return err(102, "limit must be 50..3000 mA");
+    dut::set_limit_mA(v);
+    ranging::refresh_limits();
+    ok();
+  } else if (keyword_is(k, "DUT:LIMIT?")) {
+    ok(dut::limit_mA());
+  } else if (keyword_is(k, "DUT:FAULT?")) {
+    if (!dut::fault()) return ok("0");
+    snprintf(buf, sizeof buf, "1,%ld", static_cast<long>(dut::fault_milliamps()));
+    ok(buf);
+  } else if (keyword_is(k, "SIM:LOAD")) {
+    uint32_t v;
+    if (!need_args(c, 1)) return;
+    if (!ezpp::parse_u32(c.args[0], &v) || v > 3000) return err(102, "load must be 0..3000 mA");
+    acs::set_sim_load_A(v * 1e-3f);
+    ok();
+  } else if (keyword_is(k, "SIM:LOAD?")) {
+    ok(static_cast<uint32_t>(lroundf(acs::sim_load_A() * 1000)));
   } else if (keyword_is(k, "INA?")) {
     snprintf(buf, sizeof buf, "%d,%lu,%lu", ina::present() ? 1 : 0,
              static_cast<unsigned long>(ina::missed_cycles()),
@@ -163,7 +211,7 @@ void handle(char* line) {
     ok(ina::settings().avg);
   } else if (keyword_is(k, "INA:BUS?")) {
     ok(ina::settings().bus_on ? "1" : "0");
-  } else if (keyword_is(k, "DUT:PWR") || keyword_is(k, "CAL:ZERO") || keyword_is(k, "UART:BAUD")) {
+  } else if (keyword_is(k, "CAL:ZERO") || keyword_is(k, "UART:BAUD")) {
     err(105, "not implemented yet");
   } else {
     err(101, "unknown command");

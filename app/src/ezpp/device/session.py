@@ -17,11 +17,12 @@ import numpy as np
 
 from ezpp import PROTO_VERSION
 from ezpp.core.acs import AcsConversion
+from ezpp.core.autorange import AutoRangeConfig
 from ezpp.core.ina import InaConversion
 from ezpp.core.livebuffer import LiveBuffer
 from ezpp.protocol import (
-    RANGE_NAMES, AcsBlock, ErrorMsg, Event, EventKind, Hello, InaBlock, PacketType, Status,
-    StreamDecoder, parse,
+    RANGE_NAMES, AcsBlock, ErrorMsg, Event, EventKind, FaultCode, Hello, InaBlock, PacketType,
+    Status, StreamDecoder, parse,
 )
 
 from .transport import Transport
@@ -29,6 +30,16 @@ from .transport import Transport
 LIVE_SECONDS = 30.0
 MAX_LIVE_SAMPLES = 8_000_000
 INA_LIVE_POINTS = 200_000  # ~7 min at the default 458 cycles/s
+HISTORY = 20_000           # range switches, marks and invalid cycles kept for the lane
+
+
+@dataclass
+class Mark:
+    """Something to show on the timeline: DUT power changes and faults."""
+    t: float      # seconds since stream start
+    kind: int     # EventKind
+    a: int
+    value: int
 
 
 class CommandError(Exception):
@@ -54,7 +65,18 @@ class DeviceSession:
         self.ina_buffer = LiveBuffer(INA_LIVE_POINTS)  # joined INA3221 current, amps
         self.vdut_buffer = LiveBuffer(INA_LIVE_POINTS)  # DUT voltage, volts
         self.range: str | None = None
+        self.range_auto = False
+        self.autorange = AutoRangeConfig()
         self.ina_cycles = 0
+        self.ina_invalid = 0
+        # Timeline, in seconds since stream start
+        self.range_history: collections.deque[tuple[float, int]] = collections.deque(maxlen=HISTORY)
+        self.invalid_marks: collections.deque[float] = collections.deque(maxlen=HISTORY)
+        self.marks: collections.deque[Mark] = collections.deque(maxlen=HISTORY)
+        # DUT power switch
+        self.dut_on: bool | None = None
+        self.dut_fault_mA: int | None = None
+        self.dut_limit_mA: int | None = None
         self.descriptor: dict = {}
         self.idn = ""
         self.status: Status | None = None
@@ -96,10 +118,7 @@ class DeviceSession:
                 f"device speaks protocol v{proto}, this app speaks v{PROTO_VERSION}; "
                 "update the firmware or the app")
         self._apply_descriptor(json.loads(self.command("SYS:DESC?")))
-        try:
-            self.range = self.command("RANGE?")
-        except CommandError:
-            self.range = None  # firmware before milestone 3
+        self._query_state()
         self._log(f"Connected: {self.idn}")
         if self.ina_present:
             self._log(f"INA3221 found · range {self.range}")
@@ -120,12 +139,33 @@ class DeviceSession:
             self._reader.join(timeout=2)
         self.transport.close()
 
+    def _query_state(self) -> None:
+        """Range and DUT power state; each part is skipped on older firmware."""
+        def ask(cmd: str) -> str | None:
+            try:
+                return self.command(cmd)
+            except CommandError:
+                return None
+        self.range = ask("RANGE?")
+        self.range_auto = ask("RANGE:AUTO?") == "1"
+        pwr = ask("DUT:PWR?")
+        self.dut_on = None if pwr is None else pwr == "1"
+        fault = ask("DUT:FAULT?")
+        self.dut_fault_mA = int(fault.split(",")[1]) if fault and fault.startswith("1,") else None
+        limit = ask("DUT:LIMIT?")
+        self.dut_limit_mA = int(limit) if limit and limit.isdigit() else None
+
     def start_stream(self) -> None:
         for b in (self.buffer, self.ina_buffer, self.vdut_buffer):
             b.clear()
         self.decoder.reset_sequence()
         self._t_origin_ns = None
-        self.acs_blocks = self.samples = self.ina_cycles = 0
+        self.acs_blocks = self.samples = self.ina_cycles = self.ina_invalid = 0
+        self.range_history.clear()
+        self.invalid_marks.clear()
+        self.marks.clear()
+        if self.range in RANGE_NAMES:  # the range in force when the stream starts
+            self.range_history.append((float("-inf"), RANGE_NAMES.index(self.range)))
         self.command("STREAM START")
         self.streaming = True
 
@@ -142,9 +182,28 @@ class DeviceSession:
         self._apply_descriptor(json.loads(self.command("SYS:DESC?")))
 
     def set_range(self, name: str) -> None:
+        """LOW, MID, HIGH (manual) or AUTO."""
         name = name.upper()
         self.command(f"RANGE {name}")
-        self.range = name
+        if name == "AUTO":
+            self.range_auto = True
+        else:
+            self.range_auto = False
+            self.range = name
+
+    def set_dut_power(self, on: bool) -> None:
+        self.command(f"DUT:PWR {'ON' if on else 'OFF'}")
+        self.dut_on = on
+        if on:
+            self.dut_fault_mA = None
+
+    def power_cycle(self, off_ms: int = 1000) -> None:
+        self.command(f"DUT:PWR CYCLE {off_ms}")
+        self.dut_on = False
+
+    def set_dut_limit(self, milliamps: int) -> None:
+        self.command(f"DUT:LIMIT {milliamps}")
+        self.dut_limit_mA = milliamps
 
     @property
     def ina_present(self) -> bool:
@@ -233,6 +292,10 @@ class DeviceSession:
                 t = self._seconds(j.t_ns)
                 gap = 2.5 * self.ina.cycle_s
                 self.ina_buffer.append_points(t, j.amps, gap)
+                bad = ~np.isfinite(j.amps)
+                if bad.any():
+                    self.ina_invalid += int(bad.sum())
+                    self.invalid_marks.extend(t[bad].tolist())
                 if np.isfinite(j.vdut).any():
                     self.vdut_buffer.append_points(t, j.vdut, gap)
                 self.ina_cycles += len(j)
@@ -245,8 +308,22 @@ class DeviceSession:
                 self._log("Stream started" if obj.a else "Stream stopped")
             elif obj.kind == EventKind.RANGE and obj.a < len(RANGE_NAMES):
                 self.range = RANGE_NAMES[obj.a]
-                old = RANGE_NAMES[obj.b] if obj.b < len(RANGE_NAMES) else "?"
-                self._log(f"Range {old} → {self.range}")
+                self.range_history.append((float(self._seconds(obj.t_ns)), obj.a))
+                if not obj.value:  # auto switches are many; they show in the lane
+                    old = RANGE_NAMES[obj.b] if obj.b < len(RANGE_NAMES) else "?"
+                    self._log(f"Range {old} → {self.range}")
+            elif obj.kind == EventKind.DUT_POWER:
+                self.dut_on = bool(obj.a)
+                self.marks.append(Mark(float(self._seconds(obj.t_ns)), obj.kind, obj.a, obj.value))
+                self._log(f"DUT power {'on' if obj.a else 'off'}")
+            elif obj.kind == EventKind.FAULT:
+                self.marks.append(Mark(float(self._seconds(obj.t_ns)), obj.kind, obj.a, obj.value))
+                if obj.a == FaultCode.OVERCURRENT:
+                    self.dut_fault_mA = obj.value
+                    self._log(f"OVERCURRENT: {obj.value} mA, past the {self.dut_limit_mA} mA "
+                              "limit. DUT switched off; switch it on again when ready.")
+                else:
+                    self._log(f"Fault {obj.a}: {obj.value}")
             else:
                 self._log(f"Event {obj.kind} a={obj.a} b={obj.b} value={obj.value}")
         elif isinstance(obj, ErrorMsg):
@@ -256,6 +333,7 @@ class DeviceSession:
 
     def _apply_descriptor(self, desc: dict) -> None:
         self.descriptor = desc
+        self.autorange = AutoRangeConfig.from_descriptor(desc.get("autorange"))
         ina = self._ina_sensor()
         self.ina = InaConversion.from_descriptor(ina) if ina else InaConversion()
         sensor = self._acs_sensor()

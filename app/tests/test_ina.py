@@ -97,15 +97,15 @@ def test_full_cycle_average_in_every_range(rng_name):
     assert t.read_line(1) == "OK"
     t._start_ns = 0
     t._range_switch_ns = -(1 << 62)  # switched long before this cycle
-    t._ina_cycles_until(4_000_000_000)
+    t._advance_to(4_000_000_000)
     t._ina_flush(force=True)
     dec = StreamDecoder()
     conv = InaConversion.from_descriptor(t.descriptor()["sensors"][1])
     amps = []
-    for p in dec.feed(t.read_data(1 << 24, 0.1)):
-        assert p.type == PacketType.INA_BLOCK
-        b = parse(p)
-        amps.append(conv.join(b.times_ns(), b.records).amps)
+    for p in dec.feed(t.read_data(1 << 26, 0.1)):
+        if p.type == PacketType.INA_BLOCK:
+            b = parse(p)
+            amps.append(conv.join(b.times_ns(), b.records).amps)
     amps = np.concatenate(amps)
     assert np.isfinite(amps).all()                   # nothing lost, no switch
     true_mean = sim_current_A(np.arange(1000)).mean()

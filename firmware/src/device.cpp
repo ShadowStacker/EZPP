@@ -4,6 +4,8 @@
 
 #include "acs_sampler.h"
 #include "config.h"
+#include "dut_power.h"
+#include "ranging.h"
 #include "ina_reader.h"
 #include "protocol.h"
 
@@ -34,6 +36,7 @@ size_t descriptor_json(char* out, size_t cap) {
   const ina::Settings& is = ina::settings();
   const ezpp::ina3221::Timing tm = ina::timing();
   const bool ina_present = ina::present() || g_settings.sim;
+  const ezpp::AutoRangeConfig& ar = ranging::config();
   const int n = snprintf(
       out, cap,
       "{\"proto\":%u,\"fw\":\"%s\",\"board\":\"%s\",\"serial\":\"%s\","
@@ -49,6 +52,8 @@ size_t descriptor_json(char* out, size_t cap) {
       "{\"ch\":1,\"shunt_ohm\":%g,\"ranges\":[0,1,2]},"
       "{\"ch\":2,\"shunt_ohm\":%g,\"ranges\":[0,1]},"
       "{\"ch\":3,\"shunt_ohm\":%g,\"ranges\":[0]}]}],"
+      "\"autorange\":{\"up_mA\":[%g,%g],\"down_mA\":[%g,%g],\"fast_up_mA\":[%g,%g],"
+      "\"hold_ms\":%g},\"dut_power\":{\"limit_mA\":%lu},"
       "\"sim\":%s}",
       ezpp::kProtoVersion, EZPP_FW_VERSION, board(), serial_number(),
       static_cast<unsigned long>(rate), g_settings.acs_avg,
@@ -58,7 +63,9 @@ size_t descriptor_json(char* out, size_t cap) {
       static_cast<unsigned long>(tm.cycle_ns() / 1000), static_cast<unsigned long>(tm.window_ns() / 1000),
       cfg::kInaVdutChannel, static_cast<double>(cfg::kInaShuntOhm[0]),
       static_cast<double>(cfg::kInaShuntOhm[1]), static_cast<double>(cfg::kInaShuntOhm[2]),
-      g_settings.sim ? "true" : "false");
+      ar.up_A[0] * 1e3, ar.up_A[1] * 1e3, ar.down_A[0] * 1e3, ar.down_A[1] * 1e3,
+      ar.fast_up_A[0] * 1e3, ar.fast_up_A[1] * 1e3, ar.hold_ns * 1e-6,
+      static_cast<unsigned long>(dut::limit_mA()), g_settings.sim ? "true" : "false");
   return n < 0 ? 0 : (static_cast<size_t>(n) < cap ? static_cast<size_t>(n) : cap - 1);
 }
 

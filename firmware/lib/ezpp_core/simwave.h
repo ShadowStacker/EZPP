@@ -15,6 +15,10 @@ float sim_current_A(uint32_t pos_permille);
 // would produce for sample `index` at `rate_hz`, including a little noise.
 // `rng` is caller-owned state for the noise generator.
 uint16_t sim_acs_raw(uint64_t index, uint32_t rate_hz, uint32_t* rng);
+// The same for a given current (e.g. the waveform with the DUT switched off).
+uint16_t sim_acs_raw_for(float amps, uint32_t* rng);
+// Current of the waveform at sample `index` of a stream at `rate_hz`.
+float sim_current_at(uint64_t index, uint32_t rate_hz);
 
 constexpr uint32_t kSimCycleMs = 4000;
 

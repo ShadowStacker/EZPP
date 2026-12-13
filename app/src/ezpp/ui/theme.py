@@ -25,6 +25,9 @@ QPushButton:hover, QComboBox:hover {{ border-color: #3a4250; }}
 QPushButton:disabled, QComboBox:disabled {{ color: #5b6472; }}
 QPushButton#primary {{ background: {AMBER}; color: #0b0d10; border: none; font-weight: 600; }}
 QPushButton#primary:disabled {{ background: #4a3d22; color: #8a7a5a; }}
+QPushButton#dutOn {{ color: {GREEN}; border-color: #2c5a40; }}
+QPushButton#dutOff {{ color: {MUTED}; }}
+QPushButton#dutFault {{ color: #0b0d10; background: {RED}; border: none; font-weight: 600; }}
 QComboBox QAbstractItemView {{ background: {PANEL}; selection-background-color: #2a313b; }}
 QCheckBox, QWidget#spacer {{ background: transparent; }}
 QCheckBox::indicator {{ width: 16px; height: 16px; border: 1px solid #3a4250; border-radius: 4px; background: {BG}; }}

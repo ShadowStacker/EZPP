@@ -3,6 +3,7 @@
 #include <string.h>
 #include <unity.h>
 
+#include "autorange.h"
 #include "cmdline.h"
 #include "ina3221.h"
 #include "protocol.h"
@@ -196,6 +197,98 @@ static void test_sim_ina_model() {
   TEST_ASSERT_INT_WITHIN(1, 3, sh[2]);     // 12 µA on 10 Ω = 120 µV = 3 counts
 }
 
+// ---- auto-ranging (same scenarios as app/tests/test_autorange.py)
+static const float kOhm[3] = {0.1f, 1.0f, 10.0f};
+
+static void make_cycle(InaRecord* r, Range rg, int16_t s1, int16_t s2, int16_t s3,
+                       uint8_t extra = 0) {
+  const int16_t s[3] = {s1, s2, s3};
+  for (uint8_t i = 0; i < 3; ++i) {
+    uint8_t f = kInaBusValid | extra;
+    if (ina3221::overflowed(s[i])) f |= kInaOverflow;
+    if (!(f & (kInaOverflow | kInaRangeSwitch))) f |= kInaValid;
+    r[i] = InaRecord{0, static_cast<uint8_t>(i + 1), rg, f, 0, s[i], 0};
+  }
+}
+
+static void test_join_cycle() {
+  InaRecord r[3];
+  make_cycle(r, kRangeLow, 3, 30, 300);  // 1.2 mA
+  JoinResult j = join_cycle(r, 3, kOhm);
+  TEST_ASSERT_TRUE(j.ok);
+  TEST_ASSERT_EQUAL(3, j.ch);
+  TEST_ASSERT_FLOAT_WITHIN(1e-6f, 1.2e-3f, j.amps);
+  TEST_ASSERT_FALSE(j.overflow);
+  make_cycle(r, kRangeLow, 305, 3050, 4095);  // 122 mA: CH3 overflows, CH2 takes over
+  j = join_cycle(r, 3, kOhm);
+  TEST_ASSERT_TRUE(j.ok && j.overflow);
+  TEST_ASSERT_EQUAL(2, j.ch);
+  TEST_ASSERT_FLOAT_WITHIN(1e-5f, 0.122f, j.amps);
+  make_cycle(r, kRangeHigh, 305, 173, 182);  // bypassed channels are ignored
+  j = join_cycle(r, 3, kOhm);
+  TEST_ASSERT_EQUAL(1, j.ch);
+  make_cycle(r, kRangeMid, 30, 300, 100, kInaRangeSwitch);
+  j = join_cycle(r, 3, kOhm);
+  TEST_ASSERT_FALSE(j.ok);
+  TEST_ASSERT_TRUE(j.switching);
+}
+
+static void test_fast_target() {
+  AutoRangeConfig c;
+  TEST_ASSERT_EQUAL(kRangeLow, fast_target(c, kRangeLow, 0.011f));
+  TEST_ASSERT_EQUAL(kRangeMid, fast_target(c, kRangeLow, 0.012f));
+  TEST_ASSERT_EQUAL(kRangeHigh, fast_target(c, kRangeLow, 0.200f));
+  TEST_ASSERT_EQUAL(kRangeMid, fast_target(c, kRangeMid, 0.100f));
+  TEST_ASSERT_EQUAL(kRangeHigh, fast_target(c, kRangeMid, 0.140f));
+  TEST_ASSERT_EQUAL(kRangeHigh, fast_target(c, kRangeHigh, 0.0f));  // never down
+}
+
+static JoinResult joined(float amps, bool ok = true, bool overflow = false) {
+  return JoinResult{ok, static_cast<uint8_t>(ok ? 1 : 0), amps, overflow, false};
+}
+
+static void test_autoranger_up_and_down_with_hold() {
+  AutoRanger a;
+  const int64_t ms = 1000000;
+  TEST_ASSERT_EQUAL(kRangeLow, a.on_cycle(kRangeLow, joined(5e-3f), 0));
+  TEST_ASSERT_EQUAL(kRangeMid, a.on_cycle(kRangeLow, joined(7e-3f), 2 * ms));
+  TEST_ASSERT_EQUAL(kRangeHigh, a.on_cycle(kRangeLow, joined(0.122f), 2 * ms));  // straight up
+  a.note_switch(3 * ms);
+  // Below 60 mA in HIGH: down to MID only after 5 ms below and 5 ms since the switch.
+  TEST_ASSERT_EQUAL(kRangeHigh, a.on_cycle(kRangeHigh, joined(0.01f), 4 * ms));
+  TEST_ASSERT_EQUAL(kRangeHigh, a.on_cycle(kRangeHigh, joined(0.01f), 8 * ms));
+  TEST_ASSERT_EQUAL(kRangeMid, a.on_cycle(kRangeHigh, joined(0.01f), 9 * ms));
+  a.note_switch(9 * ms);
+  // A sample above the down threshold restarts the hold.
+  TEST_ASSERT_EQUAL(kRangeMid, a.on_cycle(kRangeMid, joined(1e-3f), 12 * ms));
+  TEST_ASSERT_EQUAL(kRangeMid, a.on_cycle(kRangeMid, joined(5e-3f), 15 * ms));
+  TEST_ASSERT_EQUAL(kRangeMid, a.on_cycle(kRangeMid, joined(1e-3f), 16 * ms));
+  TEST_ASSERT_EQUAL(kRangeMid, a.on_cycle(kRangeMid, joined(1e-3f), 20 * ms));
+  TEST_ASSERT_EQUAL(kRangeLow, a.on_cycle(kRangeMid, joined(1e-3f), 21 * ms));
+}
+
+static void test_autoranger_overflow_and_switching() {
+  AutoRanger a;
+  // Overflow of the range's own shunt moves up even if the fallback reads low.
+  TEST_ASSERT_EQUAL(kRangeMid, a.on_cycle(kRangeLow, joined(0.005f, true, true), 0));
+  // Nothing usable in HIGH (over 1.6 A): stay.
+  TEST_ASSERT_EQUAL(kRangeHigh, a.on_cycle(kRangeHigh, joined(0, false, true), 0));
+  // A cycle measured during a switch carries no information.
+  JoinResult sw{false, 0, 0, false, true};
+  TEST_ASSERT_EQUAL(kRangeMid, a.on_cycle(kRangeMid, sw, 100000000));
+}
+
+static void test_acs_zero_tracker() {
+  AcsZeroTracker z(2068.2f, 330.9f);
+  TEST_ASSERT_FALSE(z.converged());
+  for (int i = 0; i < 40; ++i) z.update(2080.0f + 0.01f * 330.9f, 0.01f);  // offset +11.8 counts
+  TEST_ASSERT_TRUE(z.converged());
+  TEST_ASSERT_FLOAT_WITHIN(0.01f, 2080.0f, z.zero_counts());
+  z.update(2080.0f + 50.0f, 0.0f);  // wild outlier ignored once settled
+  TEST_ASSERT_FLOAT_WITHIN(0.01f, 2080.0f, z.zero_counts());
+  TEST_ASSERT_FLOAT_WITHIN(0.01f, 2080.0f + 0.012f * 330.9f, z.counts_for(0.012f));
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_crc_check_value);
@@ -212,5 +305,10 @@ int main(int, char**) {
   RUN_TEST(test_ranges);
   RUN_TEST(test_ina_block_encoding);
   RUN_TEST(test_sim_ina_model);
+  RUN_TEST(test_join_cycle);
+  RUN_TEST(test_fast_target);
+  RUN_TEST(test_autoranger_up_and_down_with_hold);
+  RUN_TEST(test_autoranger_overflow_and_switching);
+  RUN_TEST(test_acs_zero_tracker);
   return UNITY_END();
 }
