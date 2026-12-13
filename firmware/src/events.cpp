@@ -4,9 +4,10 @@
 
 namespace events {
 namespace {
-constexpr uint8_t kSize = 32;
+// Markers can fire in bursts (a DUT toggling a pin); 256 events is 4 KB.
+constexpr uint16_t kSize = 256;
 Event g_q[kSize];
-volatile uint8_t g_head = 0, g_tail = 0;
+volatile uint16_t g_head = 0, g_tail = 0;
 volatile uint32_t g_lost = 0;
 
 inline uint32_t irq_save() {
@@ -22,7 +23,7 @@ inline void irq_restore(uint32_t primask) {
 
 bool push(uint8_t kind, uint8_t a, uint16_t b, int32_t value, int64_t t_ns) {
   const uint32_t pm = irq_save();
-  const uint8_t next = static_cast<uint8_t>((g_head + 1) % kSize);
+  const uint16_t next = static_cast<uint16_t>((g_head + 1) % kSize);
   const bool ok = next != g_tail;
   if (ok) {
     g_q[g_head] = Event{t_ns, kind, a, b, value};
@@ -39,7 +40,7 @@ bool pop(Event* out) {
   const bool ok = g_tail != g_head;
   if (ok) {
     *out = g_q[g_tail];
-    g_tail = static_cast<uint8_t>((g_tail + 1) % kSize);
+    g_tail = static_cast<uint16_t>((g_tail + 1) % kSize);
   }
   irq_restore(pm);
   return ok;

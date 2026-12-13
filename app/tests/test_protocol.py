@@ -108,9 +108,24 @@ def test_ina_block_roundtrip():
 
 
 def test_status_with_and_without_ina_missed():
-    st = Status(1, 2, 3, 4, 500, 25.5, 100_000, ina_missed=9)
+    st = Status(1, 2, 3, 4, 500, 25.5, 100_000, ina_missed=9, events_lost=2)
     payload = encode_status(st)
-    assert len(payload) == 32
+    assert len(payload) == 36
     assert parse(Packet(PacketType.STATUS, 1, payload)) == st
+    v2 = parse(Packet(PacketType.STATUS, 1, payload[:32]))     # firmware 0.2.0 / 0.3.0
+    assert v2.ina_missed == 9 and v2.events_lost == 0
     old = parse(Packet(PacketType.STATUS, 1, payload[:28]))   # firmware 0.1.0
     assert old.ina_missed == 0 and old.acs_rate_hz == 100_000
+
+
+def test_uart_line_golden_bytes():
+    # Same bytes as firmware/test/test_core: test_uart_line_golden_packet
+    from ezpp.protocol import UartFlag, UartLine, encode_uart_line
+    pkt = encode_packet(PacketType.UART_LINE, 5, encode_uart_line(1_000_000_000, "Hi", UartFlag.SIMULATED))
+    assert pkt[:-2].hex(" ") == "a5 5a 01 30 0c 00 05 00 00 ca 9a 3b 00 00 00 00 02 00 48 69"
+    dec = StreamDecoder().feed(pkt)
+    obj = parse(dec[0])
+    assert obj == UartLine(1_000_000_000, "Hi", UartFlag.SIMULATED)
+    # Bytes that are not UTF-8 do not break the line
+    bad = parse(Packet(PacketType.UART_LINE, 1, encode_uart_line(1, b"caf\xe9 ok")))
+    assert bad.text.endswith(" ok")

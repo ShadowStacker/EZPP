@@ -6,9 +6,11 @@
 #include "autorange.h"
 #include "cmdline.h"
 #include "ina3221.h"
+#include "ltc4150.h"
 #include "protocol.h"
 #include "ringbuf.h"
 #include "simwave.h"
+#include "uartlog.h"
 
 using namespace ezpp;
 
@@ -289,6 +291,100 @@ static void test_acs_zero_tracker() {
   TEST_ASSERT_FLOAT_WITHIN(0.01f, 2080.0f + 0.012f * 330.9f, z.counts_for(0.012f));
 }
 
+static void test_uart_line_builder() {
+  UartLineBuilder b;
+  const char* in = "\0\0DEBUG | hello\r\n\r\nnext";
+  int64_t t = 1000;
+  int lines = 0;
+  for (size_t i = 0; i < 23; ++i, t += 87) {
+    if (b.feed(static_cast<uint8_t>(in[i]), t)) {
+      ++lines;
+      TEST_ASSERT_EQUAL_STRING("DEBUG | hello", b.text());
+      TEST_ASSERT_EQUAL(13, b.length());
+      TEST_ASSERT_EQUAL_INT64(1000 + 2 * 87, b.t_ns());  // first non-NUL byte
+      TEST_ASSERT_EQUAL_UINT8(0, b.flags());
+      b.clear();
+    }
+  }
+  TEST_ASSERT_EQUAL(1, lines);  // the empty line is skipped
+  TEST_ASSERT_TRUE(b.pending());
+  TEST_ASSERT_FALSE(b.idle(t + 1000, 200000000));
+  TEST_ASSERT_TRUE(b.idle(t + 300000000, 200000000));  // "next", unfinished
+  TEST_ASSERT_EQUAL_STRING("next", b.text());
+  TEST_ASSERT_EQUAL_UINT8(kUartPartial, b.flags());
+  b.clear();
+  // A line longer than the limit is cut, then continues
+  size_t cuts = 0;
+  for (size_t i = 0; i < kUartMaxLine + 10; ++i) {
+    if (b.feed('x', i)) {
+      ++cuts;
+      TEST_ASSERT_EQUAL(kUartMaxLine, b.length());
+      TEST_ASSERT_EQUAL_UINT8(kUartPartial, b.flags());
+      b.clear();
+    }
+  }
+  TEST_ASSERT_EQUAL(1, cuts);
+  TEST_ASSERT_TRUE(b.feed('\n', 0));
+  TEST_ASSERT_EQUAL(10, b.length());
+  TEST_ASSERT_EQUAL_INT64(kUartMaxLine, b.t_ns());
+}
+
+static void test_uart_line_golden_packet() {
+  // Same bytes as app/tests/test_protocol.py::test_uart_line_golden_bytes
+  const uint8_t expected[] = {0xa5, 0x5a, 0x01, 0x30, 0x0c, 0x00, 0x05, 0x00, 0x00, 0xca,
+                              0x9a, 0x3b, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x48, 0x69};
+  uint8_t buf[64];
+  PacketWriter w(buf, sizeof buf);
+  w.begin(kUartLine, 5);
+  write_uart_line(w, 1000000000LL, kUartSimulated, "Hi", 2);
+  const size_t n = w.finish();
+  TEST_ASSERT_EQUAL(sizeof expected + 2, n);
+  TEST_ASSERT_EQUAL_HEX8_ARRAY(expected, buf, sizeof expected);
+  TEST_ASSERT_EQUAL_HEX16(crc16(buf, sizeof expected), buf[n - 2] | (buf[n - 1] << 8));
+}
+
+static void test_ltc4150() {
+  const double per_tick = ltc_coulombs_per_tick(0.05);
+  TEST_ASSERT_DOUBLE_WITHIN(1e-4, 0.61444, per_tick);
+  TEST_ASSERT_DOUBLE_WITHIN(1e-4, 0.17068, per_tick / 3.6);  // mAh
+  LtcSim sim(per_tick);
+  // 1 A for 2 s at 1 kHz: 3 ticks (3.25 expected)
+  int ticks = 0;
+  for (int i = 0; i < 2000; ++i) ticks += sim.add(1.0, 1e-3);
+  TEST_ASSERT_EQUAL(3, ticks);
+  TEST_ASSERT_DOUBLE_WITHIN(1e-6, 2.0 - 3 * per_tick, sim.accumulated());
+  LtcCounts c;
+  c.tick(true);
+  c.tick(true);
+  c.tick(false);
+  TEST_ASSERT_EQUAL_INT32(1, c.net);
+  TEST_ASSERT_EQUAL_UINT32(2, c.discharge);
+  TEST_ASSERT_EQUAL_UINT32(1, c.charge);
+}
+
+static void test_sim_activity() {
+  // Sorted, and markers line up with the current waveform.
+  for (size_t i = 1; i < sim_activity_count(); ++i)
+    TEST_ASSERT_TRUE(sim_activity(i - 1).ms <= sim_activity(i).ms);
+  int tx_up = -1, tx_down = -1;
+  for (size_t i = 0; i < sim_activity_count(); ++i) {
+    const SimActivity& a = sim_activity(i);
+    if (a.kind == kSimActMarker && a.arg == 0) (a.level ? tx_up : tx_down) = a.ms;
+  }
+  TEST_ASSERT_EQUAL(864, tx_up);
+  TEST_ASSERT_EQUAL(1784, tx_down);
+  TEST_ASSERT_EQUAL_FLOAT(122e-3f, sim_current_A(tx_up / 4));
+  TEST_ASSERT_EQUAL_FLOAT(9e-3f, sim_current_A(tx_down / 4));
+  // Golden lines, shared with app/tests/test_uartlog.py
+  char line[160];
+  sim_log_line(kSimLineStartTx, 3, 3723456, line, sizeof line);
+  TEST_ASSERT_EQUAL_STRING("DEBUG | 01:02:03 3723 [RadioIf] Started Tx (id=0xe58cf102 len=48)", line);
+  sim_log_line(kSimLineRx, 3, 3725000, line, sizeof line);
+  TEST_ASSERT_EQUAL_STRING(
+      "INFO  | 01:02:05 3725 [RadioIf] Lora RX (id=0xbfd6ab58 from=!a3f2c1d0 hop_lim=2 rssi=-93)",
+      line);
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_crc_check_value);
@@ -310,5 +406,9 @@ int main(int, char**) {
   RUN_TEST(test_autoranger_up_and_down_with_hold);
   RUN_TEST(test_autoranger_overflow_and_switching);
   RUN_TEST(test_acs_zero_tracker);
+  RUN_TEST(test_uart_line_builder);
+  RUN_TEST(test_uart_line_golden_packet);
+  RUN_TEST(test_ltc4150);
+  RUN_TEST(test_sim_activity);
   return UNITY_END();
 }

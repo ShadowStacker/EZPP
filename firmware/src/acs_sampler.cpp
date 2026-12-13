@@ -4,6 +4,7 @@
 #include <Arduino.h>
 
 #include "dut_power.h"
+#include "ltc.h"
 #include "ranging.h"
 #include "simwave.h"
 #include "timebase.h"
@@ -22,6 +23,7 @@ volatile bool g_sim = false;
 volatile float g_sim_load_A = 0;
 volatile bool g_running = false;
 uint32_t g_rate = cfg::kAcsRateDefault;
+float g_dt_s = 1e-5f;
 uint32_t g_sim_rng = 12345;
 int64_t g_start_ns = 0;
 
@@ -31,6 +33,7 @@ void adc_isr() {
   if (g_sim) {
     const float amps = dut::on() ? ezpp::sim_current_at(idx, g_rate) + g_sim_load_A : 0.0f;
     v = ezpp::sim_acs_raw_for(amps, &g_sim_rng);
+    if (ltc::sim_add(amps, g_dt_s)) ltc::sim_tick(g_start_ns + timebase::ticks_to_ns(idx, g_rate));
   }
   ranging::on_acs_sample(v);  // fast up-ranging and overcurrent cut-off
 
@@ -95,6 +98,7 @@ bool start(uint32_t rate_hz, uint8_t avg, bool simulate) {
     return false;
   }
   g_rate = actual;
+  g_dt_s = 1.0f / static_cast<float>(actual);
   g_running = true;
   return true;
 }

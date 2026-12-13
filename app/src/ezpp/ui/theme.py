@@ -37,6 +37,21 @@ QFrame#card {{ background: {PANEL}; border: 1px solid {BORDER}; border-radius: 1
 QLabel#cardTitle {{ color: {MUTED}; font-size: 11px; font-weight: 600; letter-spacing: 1px; background: transparent; }}
 QLabel#cardSource {{ color: #5b6472; font-size: 10px; background: transparent; }}
 QLabel#cardValue {{ font-family: 'JetBrains Mono', Consolas, monospace; font-size: 22px; background: transparent; }}
+QPushButton#live {{ color: {GREEN}; border-color: #2c5a40; font-weight: 600; }}
+QLabel#hint {{ color: #7d8796; font-size: 11px; background: transparent; }}
+QLabel#chargeCell {{ font-family: 'JetBrains Mono', Consolas, monospace; font-size: 12px; background: transparent; }}
+QLineEdit {{ background: {BG}; border: 1px solid {BORDER}; border-radius: 6px; padding: 4px 8px; }}
+QLineEdit:focus {{ border-color: #3a4250; }}
+QTabWidget::pane {{ border: none; }}
+QTabBar::tab {{ background: transparent; color: {MUTED}; padding: 6px 14px; border: none; border-bottom: 2px solid transparent; }}
+QTabBar::tab:selected {{ color: {TEXT}; border-bottom: 2px solid {AMBER}; }}
+QTableView, QTableWidget {{
+    background: {PANEL}; border: 1px solid {BORDER}; border-radius: 10px; color: #c3cad4;
+    selection-background-color: #2a313b; selection-color: {TEXT}; gridline-color: {BORDER};
+}}
+QHeaderView::section {{ background: {PANEL}; color: {MUTED}; border: none; border-bottom: 1px solid {BORDER}; padding: 4px 6px; font-size: 11px; }}
+QSplitter::handle {{ background: transparent; height: 6px; }}
+QDialog {{ background: {BG}; }}
 QPlainTextEdit {{
     background: {PANEL}; border: 1px solid {BORDER}; border-radius: 10px;
     font-family: 'JetBrains Mono', Consolas, monospace; font-size: 12px; color: #c3cad4;

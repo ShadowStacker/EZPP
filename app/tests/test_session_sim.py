@@ -183,3 +183,57 @@ def test_device_error_packet_is_logged(session):
     session.transport._emit(PacketType.ERROR, struct.pack("<H", 104) + b"INA3221 I2C error (1 so far)")
     assert wait_for(lambda: any("Device error 104" in e.text for e in session.log))
     session.stop_stream()
+
+
+def test_uart_log_rules_and_markers(session):
+    from ezpp.protocol import UartFlag
+    assert session.uart_on is False and session.marker_mask == 0
+    session.set_uart(True, 921600)
+    session.set_markers(0b0111)
+    assert session.command("UART?").startswith("1,921600,")
+    assert session.command("MARK:EN?") == "7"
+    assert session.command("MARK?") == "0,0,0,-"
+    session.start_stream()
+    # One 4 s cycle has 6 lines; TX starts at 0.864 s
+    assert wait_for(lambda: len(session.uart) >= 4, timeout=4)
+    session.stop_stream()
+    lines = session.uart.snapshot()
+    assert lines[0].text.endswith("Wake from light sleep (timer)")
+    assert lines[0].level == "DEBUG" and lines[0].flags & UartFlag.SIMULATED
+    assert abs(lines[0].t - 0.720) < 0.01
+    tx = next(e for e in lines if "Started Tx" in e.text)
+    assert [h.rule for h in tx.hits] == ["tx-start"] and abs(tx.t - 0.864) < 0.01
+    assert any(r == "tx-start" for _, r, _ in session.rule_hits)
+    # M0 went high with the transmission; M2 pulsed with the BLE spike at 0.476 s
+    m0 = list(session.marker_history[0])
+    assert m0[0][1] == 0 and any(lvl == 1 and abs(t - 0.864) < 0.01 for t, lvl in m0)
+    assert any(lvl == 1 and abs(t - 0.476) < 0.01 for t, lvl in session.marker_history[2])
+    assert session.marker_lost == 0
+    kinds = {e.kind for e in session.events.snapshot()}
+    assert {"Stream", "Rule", "Marker"} <= kinds
+    assert session.command("UART:LAST?") != ""
+
+
+def test_ltc_ticks_and_charge_cross_check(session):
+    assert session.ltc_C_per_tick == pytest.approx(0.6144, rel=1e-3)
+    session.command("SIM:LOAD 800")            # ~0.8 A (TX peaks stay under the 1 A limit)
+    session.start_stream()
+    assert wait_for(lambda: session.ltc_net >= 2, timeout=4)
+    session.stop_stream()
+    assert session.command("LTC?").startswith(f"{session.ltc_net},")
+    # The three integrals agree: LTC4150 to within a tick, the ACS724 to 2%
+    ref = session.ina_charge_C
+    assert session.acs_charge_over_ina_span() == pytest.approx(ref, rel=0.02)
+    assert abs(session.ltc_charge_C - ref) <= session.ltc_C_per_tick * 1.05
+    assert any(e.kind == "LTC4150" for e in session.events.snapshot())
+    session.command("SIM:LOAD 0")
+
+
+def test_markers_off_and_uart_errors(session):
+    with pytest.raises(CommandError):
+        session.command("MARK:EN 16")
+    with pytest.raises(CommandError):
+        session.command("UART:BAUD 100")
+    session.set_markers(1)
+    session.set_markers(0)
+    assert session.command("MARK?") == "-,-,-,-"

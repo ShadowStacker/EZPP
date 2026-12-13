@@ -8,8 +8,11 @@
 #include "config.h"
 #include "device.h"
 #include "dut_power.h"
+#include "dut_uart.h"
 #include "ina3221.h"
 #include "ina_reader.h"
+#include "ltc.h"
+#include "markers.h"
 #include "protocol.h"
 #include "range.h"
 #include "ranging.h"
@@ -51,7 +54,7 @@ void handle(char* line) {
   const char* k = c.keyword;
   if (!*k) return;  // empty line: no reply
   auto& s = device::settings();
-  char buf[1600];
+  char buf[2400];
 
   if (keyword_is(k, "*IDN?")) {
     snprintf(buf, sizeof buf, "EZPP,%s,%s,%s", device::board(), device::serial_number(),
@@ -211,7 +214,52 @@ void handle(char* line) {
     ok(ina::settings().avg);
   } else if (keyword_is(k, "INA:BUS?")) {
     ok(ina::settings().bus_on ? "1" : "0");
-  } else if (keyword_is(k, "CAL:ZERO") || keyword_is(k, "UART:BAUD")) {
+  } else if (keyword_is(k, "LTC?")) {
+    const ezpp::LtcCounts lc = ltc::counts();
+    snprintf(buf, sizeof buf, "%ld,%lu,%lu", static_cast<long>(lc.net),
+             static_cast<unsigned long>(lc.discharge), static_cast<unsigned long>(lc.charge));
+    ok(buf);
+  } else if (keyword_is(k, "MARK:EN")) {
+    uint32_t v;
+    if (!need_args(c, 1)) return;
+    if (!ezpp::parse_u32(c.args[0], &v) || v > 15) return err(102, "mask must be 0..15 (bit i = Mi)");
+    markers::set_enabled(static_cast<uint8_t>(v));
+    ok();
+  } else if (keyword_is(k, "MARK:EN?")) {
+    ok(markers::enabled());
+  } else if (keyword_is(k, "MARK?")) {
+    char* p = buf;
+    for (uint8_t i = 0; i < markers::kCount; ++i) {
+      const int l = markers::level(i);
+      if (i) *p++ = ',';
+      *p++ = l < 0 ? '-' : static_cast<char>('0' + l);
+    }
+    *p = 0;
+    ok(buf);
+  } else if (keyword_is(k, "UART")) {
+    bool on;
+    if (!need_args(c, 1)) return;
+    if (!ezpp::parse_on_off(c.args[0], &on)) return err(102, "expected ON or OFF");
+    dut_uart::set_on(on);
+    ok();
+  } else if (keyword_is(k, "UART?")) {
+    snprintf(buf, sizeof buf, "%d,%lu,%lu,%lu", dut_uart::on() ? 1 : 0,
+             static_cast<unsigned long>(dut_uart::baud()),
+             static_cast<unsigned long>(dut_uart::lines()),
+             static_cast<unsigned long>(dut_uart::bytes()));
+    ok(buf);
+  } else if (keyword_is(k, "UART:BAUD")) {
+    uint32_t v;
+    if (!need_args(c, 1)) return;
+    if (!ezpp::parse_u32(c.args[0], &v) || !dut_uart::set_baud(v))
+      return err(102, "baud must be 300..3000000");
+    ok();
+  } else if (keyword_is(k, "UART:BAUD?")) {
+    ok(dut_uart::baud());
+  } else if (keyword_is(k, "UART:LAST?")) {
+    const char* last = dut_uart::last_line();
+    *last ? ok(last) : ok();
+  } else if (keyword_is(k, "CAL:ZERO")) {
     err(105, "not implemented yet");
   } else {
     err(101, "unknown command");

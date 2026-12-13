@@ -11,6 +11,11 @@ Like the firmware it also does auto-ranging (fast ACS724 trips and precise
 INA3221 decisions, with the same logic: ezpp.core.autorange), the DUT power
 switch and the overcurrent cut-off. SIM:LOAD adds a constant load.
 
+Milestone 5: the simulated node also drives the marker inputs (M0 while
+transmitting, M1 while receiving, M2 for BLE spikes), prints a Meshtastic-style
+log on its "UART" and makes the LTC4150 tick, from the same script as the
+firmware (sim_activity / sim_log_line in simwave.cpp).
+
 Faults can be injected to exercise the app's error handling.
 """
 
@@ -25,8 +30,9 @@ import numpy as np
 from ezpp import __version__
 from ezpp.core.autorange import HIGH, LOW, AutoRanger, fast_target, join_cycle
 from ezpp.protocol import (
-    RANGE_NAMES, EventKind, InaFlag, PacketType, Status, encode_acs_block, encode_event,
-    encode_hello, encode_ina_block, encode_packet, encode_status, PROTO_VERSION,
+    RANGE_NAMES, EventKind, InaFlag, PacketType, Status, UartFlag, encode_acs_block,
+    encode_event, encode_hello, encode_ina_block, encode_packet, encode_status,
+    encode_uart_line, PROTO_VERSION,
 )
 
 BLOCK = 256
@@ -44,6 +50,44 @@ FAST_WINDOW = 16        # ACS724 samples averaged by the fast path
 DUT_LIMIT_DEFAULT_MA = 1000
 NEVER = 1 << 62
 RANGE_SETTLE_NS = 100_000
+LTC_SENSE_OHM = 0.05
+LTC_C_PER_TICK = 1.0 / (32.55 * LTC_SENSE_OHM)   # 0.6144 C = 0.1707 mAh
+MARKER_PINS = (20, 21, 22, 23)
+UART_BAUD_DEFAULT = 115_200
+UART_MAX_LINE = 480
+
+# The simulated node's script for each 4 s cycle: (ms, kind, arg, level).
+# Same table as sim_activity() in firmware/lib/ezpp_core/simwave.cpp.
+MARKER, LINE = 0, 1
+WAKE, SEND, START_TX, TX_DONE, RX, SLEEP = range(6)
+SIM_ACTIVITY = (
+    (476, MARKER, 2, 1), (488, MARKER, 2, 0),
+    (720, LINE, WAKE, 0), (800, LINE, SEND, 0),
+    (864, MARKER, 0, 1), (864, LINE, START_TX, 0),
+    (1784, MARKER, 0, 0), (1784, LINE, TX_DONE, 0),
+    (1880, MARKER, 1, 1), (2796, LINE, RX, 0),
+    (2800, MARKER, 1, 0), (2804, LINE, SLEEP, 0),
+    (3284, MARKER, 2, 1), (3296, MARKER, 2, 0),
+    (3804, MARKER, 2, 1), (3816, MARKER, 2, 0),
+)
+
+
+def sim_log_line(which: int, cycle: int, uptime_ms: int) -> str:
+    """Line `which` of cycle `cycle`; same text as sim_log_line() in the firmware."""
+    ident = ((cycle * 2654435761) & 0xFFFFFFFF) ^ 0x3F2A9C11
+    s = uptime_ms // 1000
+    head = f"{(s // 3600) % 24:02d}:{(s // 60) % 60:02d}:{s % 60:02d} {s}"
+    return {
+        WAKE: f"DEBUG | {head} [Power] Wake from light sleep (timer)",
+        SEND: f"DEBUG | {head} [Router] Sending packet id=0x{ident:08x} to=^all hop_lim=3",
+        START_TX: f"DEBUG | {head} [RadioIf] Started Tx (id=0x{ident:08x} len=48)",
+        TX_DONE: f"DEBUG | {head} [RadioIf] Completed sending (id=0x{ident:08x})",
+        RX: f"INFO  | {head} [RadioIf] Lora RX (id=0x{ident ^ 0x5A5A5A5A:08x} from=!a3f2c1d0 "
+            f"hop_lim=2 rssi=-{90 + cycle % 15})",
+        SLEEP: f"DEBUG | {head} [Power] Entering light sleep for 1916 ms",
+    }.get(which, "?")
+
+
 # IN_CIRCUIT[ch - 1][range]: is the channel's shunt carrying the current?
 IN_CIRCUIT = np.array([[1, 1, 1], [1, 1, 0], [1, 0, 0]], dtype=bool)
 
@@ -140,6 +184,19 @@ class SimTransport:
         self._dut_hist_t = [-NEVER]
         self._dut_hist_on = [True]
         self._dut_on_at_ns: int | None = None
+        # Milestone 5: LTC4150, marker inputs, DUT serial log
+        self.ltc_net = self.ltc_discharge = 0
+        self._ltc_charge_C = 0.0
+        self.marker_mask = 0
+        self.marker_level = [0, 0, 0, 0]
+        self.marker_edges = [0, 0, 0, 0]
+        self.uart_on = False
+        self.uart_baud = UART_BAUD_DEFAULT
+        self.uart_lines = 0
+        self.uart_bytes = 0
+        self.uart_last = ""
+        self._act_cycle = 0
+        self._act_idx = 0
         # Stream
         self.streaming = False
         self._seq = 0
@@ -222,6 +279,9 @@ class SimTransport:
                 {"ch": 2, "shunt_ohm": 1.0, "ranges": [0, 1]},
                 {"ch": 3, "shunt_ohm": 10.0, "ranges": [0]},
             ],
+        }, {
+            "id": "ltc4150", "kind": "coulomb_counter", "int_pin": 2, "pol_pin": 3,
+            "sense_ohm": LTC_SENSE_OHM, "C_per_tick": round(LTC_C_PER_TICK, 6),
         }]
         mA = lambda pair: [round(x * 1e3, 3) for x in pair]  # noqa: E731
         return {
@@ -230,6 +290,9 @@ class SimTransport:
             "autorange": {"up_mA": mA(c.up_A), "down_mA": mA(c.down_A),
                           "fast_up_mA": mA(c.fast_up_A), "hold_ms": c.hold_ns / 1e6},
             "dut_power": {"limit_mA": self.dut_limit_mA},
+            "markers": {"pins": list(MARKER_PINS), "enabled": self.marker_mask},
+            "uart": {"rx_pin": 0, "on": self.uart_on, "baud": self.uart_baud,
+                     "max_line": UART_MAX_LINE},
             "sim": True,
         }
 
@@ -391,7 +454,41 @@ class SimTransport:
             return f"OK {self.avg}"
         if k == "SIM?":
             return "OK 1"
-        if k in ("CAL:ZERO", "UART:BAUD"):
+        if k == "LTC?":
+            return f"OK {self.ltc_net},{self.ltc_discharge},0"
+        if k == "MARK:EN":
+            if not args:
+                return "ERR 100 missing argument"
+            if not args[0].isdigit() or int(args[0]) > 15:
+                return "ERR 102 mask must be 0..15 (bit i = Mi)"
+            self._set_markers(int(args[0]), self.now_ns())
+            return "OK"
+        if k == "MARK:EN?":
+            return f"OK {self.marker_mask}"
+        if k == "MARK?":
+            return "OK " + ",".join(
+                str(self.marker_level[i]) if self.marker_mask & (1 << i) else "-" for i in range(4))
+        if k == "UART":
+            if not args:
+                return "ERR 100 missing argument"
+            if args[0].upper() not in ("ON", "OFF", "1", "0"):
+                return "ERR 102 expected ON or OFF"
+            self.uart_on = args[0].upper() in ("ON", "1")
+            return "OK"
+        if k == "UART?":
+            return f"OK {int(self.uart_on)},{self.uart_baud},{self.uart_lines},{self.uart_bytes}"
+        if k == "UART:BAUD":
+            if not args:
+                return "ERR 100 missing argument"
+            if not args[0].isdigit() or not 300 <= int(args[0]) <= 3_000_000:
+                return "ERR 102 baud must be 300..3000000"
+            self.uart_baud = int(args[0])
+            return "OK"
+        if k == "UART:BAUD?":
+            return f"OK {self.uart_baud}"
+        if k == "UART:LAST?":
+            return f"OK {self.uart_last}" if self.uart_last else "OK"
+        if k == "CAL:ZERO":
             return "ERR 105 not implemented yet"
         return "ERR 101 unknown command"
 
@@ -453,6 +550,59 @@ class SimTransport:
             t, self._dut_on_at_ns = self._dut_on_at_ns, None
             self._set_dut(True, t)
 
+    # -------------------------------------------------- milestone 5 inputs
+    def _set_markers(self, mask: int, t_ns: int) -> None:
+        for i in range(4):
+            bit = 1 << i
+            if mask & bit and not self.marker_mask & bit:
+                self.marker_level[i] = 0
+                self._event(t_ns, EventKind.MARKER, i, 0, self.marker_edges[i])
+        self.marker_mask = mask
+
+    def _marker_edge(self, i: int, level: int, t_ns: int) -> None:
+        if not self.marker_mask & (1 << i) or self.marker_level[i] == level:
+            return
+        self.marker_level[i] = level
+        self.marker_edges[i] += 1
+        self._event(t_ns, EventKind.MARKER, i, level, self.marker_edges[i])
+
+    def _uart_line(self, text: str, t_ns: int) -> None:
+        if not self.uart_on:
+            return
+        self.uart_lines += 1
+        self.uart_bytes += len(text) + 2
+        self.uart_last = text
+        self._emit(PacketType.UART_LINE, encode_uart_line(int(t_ns), text, UartFlag.SIMULATED))
+
+    def _act_ns(self) -> int:
+        ms = SIM_ACTIVITY[self._act_idx][0]
+        return self._start_ns + self._act_cycle * int(CYCLE_S * 1e9) + ms * 1_000_000
+
+    def _activity(self) -> None:
+        """Play the next step of the node's script (like simact::service)."""
+        t = self._act_ns()
+        _, kind, arg, level = SIM_ACTIVITY[self._act_idx]
+        powered = self.dut_on   # a switched-off node does nothing
+        if kind == MARKER:
+            self._marker_edge(arg, level if powered else 0, t)
+        elif powered:
+            self._uart_line(sim_log_line(arg, self._act_cycle, t // 1_000_000), t)
+        self._act_idx += 1
+        if self._act_idx == len(SIM_ACTIVITY):
+            self._act_idx = 0
+            self._act_cycle += 1
+
+    def _ltc(self, t: np.ndarray, amps: np.ndarray) -> None:
+        """LTC4150 ticks from the (noise-free) current of one ACS block."""
+        cum = self._ltc_charge_C + np.cumsum(amps) / self.rate
+        n_before = int(self._ltc_charge_C // LTC_C_PER_TICK)
+        n_after = np.floor(cum / LTC_C_PER_TICK).astype(np.int64)
+        for k in np.flatnonzero(np.diff(n_after, prepend=n_before) > 0):
+            self.ltc_net += 1
+            self.ltc_discharge += 1
+            self._event(int(t[k]), EventKind.LTC_TICK, 1, 1, self.ltc_net)
+        self._ltc_charge_C = float(cum[-1])
+
     def _cycle_pos(self, t_ns) -> np.ndarray:
         """Position in the 4 s waveform cycle (permille) at device time t_ns."""
         cycle = int(CYCLE_S * 1e9)
@@ -483,8 +633,13 @@ class SimTransport:
                 acs_end = self._start_ns + int((self._produced + BLOCK - 1) * acs_ns)
                 ina_key = self._start_ns + (self._ina_cycles + 1) * cyc if self.ina_present else NEVER
                 dut_key = self._dut_on_at_ns if self._dut_on_at_ns is not None else NEVER
-                key = min(acs_key, ina_key, dut_key)
-                if key == dut_key:
+                act_key = self._act_ns()
+                key = min(acs_key, ina_key, dut_key, act_key)
+                if key == act_key:
+                    if act_key > now_ns:
+                        break
+                    self._activity()
+                elif key == dut_key:
                     if dut_key > now_ns:
                         break
                     self._service_dut_timer(dut_key)
@@ -536,6 +691,7 @@ class SimTransport:
                 k = j0 + int(hits[0])
                 self._switch(fast_target(self.ranger.cfg, self.range, avg[k]), int(t[k]), auto=True)
                 j0 = k + 1
+        self._ltc(t, amps - noise)
         volts = (2.5 + 0.4 * amps) * (2 / 3)
         raw = np.clip(volts * 4095 / 3.3 + 0.5, 0, 4095).astype(np.uint16)
         self._emit(PacketType.ACS_BLOCK,
@@ -606,8 +762,16 @@ class SimTransport:
         self.ranger.reset()
         self._seen_switch = self._range_switch_ns
         self._start_ns = self.now_ns()
+        self.ltc_net = self.ltc_discharge = 0
+        self._ltc_charge_C = 0.0
+        self._act_cycle = self._act_idx = 0
+        self.marker_level = [0, 0, 0, 0]
+        self.marker_edges = [0, 0, 0, 0]
         self.streaming = True
         self._event(self.now_ns(), EventKind.STREAM, 1)
+        for i in range(4):   # level of each enabled marker input
+            if self.marker_mask & (1 << i):
+                self._event(self.now_ns(), EventKind.MARKER, i, 0, 0)
         self._stop.clear()
         self._thread = threading.Thread(target=self._run, name="ezpp-sim", daemon=True)
         self._thread.start()
