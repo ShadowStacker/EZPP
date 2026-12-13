@@ -20,6 +20,7 @@ dev = ["pytest>=7"]
 
 [project.scripts]
 ezpp = "ezpp.ui.app:main"
+ezpp-bench = "ezpp.bench:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
