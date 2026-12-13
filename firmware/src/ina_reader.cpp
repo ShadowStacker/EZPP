@@ -164,7 +164,8 @@ float sim_amps_at(int64_t t_ns) {
   int64_t rel = (t_ns - g_origin) % cycle;
   if (rel < 0) rel += cycle;
   if (!dut::on()) return 0.0f;
-  return sim_current_A(static_cast<uint32_t>(rel * 1000 / cycle)) + acs::sim_load_A();
+  const float wave = acs::sim_wave() ? sim_current_A(static_cast<uint32_t>(rel * 1000 / cycle)) : 0.0f;
+  return wave + acs::sim_load_A();
 }
 
 void sim_service(int64_t now) {

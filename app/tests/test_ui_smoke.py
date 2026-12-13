@@ -94,3 +94,60 @@ def test_serial_log_markers_and_rules(tmp_path):
     assert win2.session.marker_mask == 3 and win2.session.uart_on
     assert win2.session.marker_names[0] == "TX"
     win2.close()
+
+
+def test_calibration_wizard_with_simulator(tmp_path):
+    from PySide6.QtCore import QSettings
+
+    from ezpp.device.simulator import SimTransport
+    from ezpp.ui import theme
+    from ezpp.ui.main_window import SIM_ENTRY, MainWindow
+
+    SimTransport.eeprom.clear()
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    theme.apply(app)
+    win = MainWindow(QSettings(str(tmp_path / "ezpp.ini"), QSettings.IniFormat))
+    win.show()
+    assert win.connect_device(SIM_ENTRY)
+    s = win.session
+    assert win.st_cal.text() == "uncalibrated"
+    wiz = win.open_calibration()
+    wiz.time_scale = 0.12
+
+    def measure():
+        wiz.measure_btn.click()
+        for _ in range(60):
+            wait(50)
+            if not wiz._measuring:
+                return
+
+    # 1: zero, DUT off, the simulator's "multimeter" says 4.000 V
+    assert s.dut_on is False and s.range == "LOW" and wiz.dmm.text() == "4.000 V"
+    measure()
+    assert wiz.cal.zero is not None and wiz.table.rowCount() >= 4
+    # 2–4: two loads per range
+    for step, loads in ((1, ("3.3", "8")), (2, ("33", "70")), (3, ("150", "400"))):
+        wiz.next_btn.click()
+        assert wiz._step == step and s.range == ("LOW", "MID", "HIGH")[step - 1]
+        for ma in loads:
+            wiz.sim_load.setText(ma)
+            wiz.sim_set.click()
+            wait(150)
+            measure()
+        assert wiz.table.rowCount() == 2, wiz.status.text()
+        assert wiz.table.item(0, 4).text() in ("+0.00%", "-0.00%", "+0.01%", "-0.01%")
+    wiz.next_btn.click()                       # 5: ACS724
+    assert "mV/A" in wiz.fit.text()
+    wiz.next_btn.click()                       # 6: review
+    assert wiz.next_btn.text() == "Save to device" and wiz.next_btn.isEnabled()
+    wiz.note.setText("wizard test")
+    wiz.next_btn.click()
+    assert "Saved" in wiz.status.text(), wiz.status.text()
+    assert s.calibration.source == "eeprom" and s.calibration.note == "wizard test"
+    assert s.ina.channels[1].gain == pytest.approx(1 / 1.0034, rel=1e-3)
+    wiz.close_btn.click()
+    wait(50)
+    assert s.dut_on is True and s.range == "HIGH" and not s.streaming
+    assert s.command("SIM:WAVE?") == "1"
+    assert win.st_cal.text().startswith("cal ")
+    win.close()

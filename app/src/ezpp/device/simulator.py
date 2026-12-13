@@ -16,14 +16,22 @@ transmitting, M1 while receiving, M2 for BLE spikes), prints a Meshtastic-style
 log on its "UART" and makes the LTC4150 tick, from the same script as the
 firmware (sim_activity / sim_log_line in simwave.cpp).
 
+Milestone 6: the simulated hardware can be a little off nominal (SimErrors:
+INA3221 gains and offsets, ACS724 zero and sensitivity, bus voltage), so the
+calibration wizard has something to correct; SIM:WAVE OFF leaves only the
+constant SIM:LOAD, like a reference resistor; CAL:… keeps a calibration in a
+simulated EEPROM.
+
 Faults can be injected to exercise the app's error handling.
 """
 
 from __future__ import annotations
 
 import collections
+import json
 import threading
 import time
+from dataclasses import dataclass
 
 import numpy as np
 
@@ -116,6 +124,31 @@ def sim_acs_raw(first_index: int, n: int, rate_hz: int, rng: np.random.Generator
     return np.clip(volts * 4095 / 3.3 + 0.5, 0, 4095).astype(np.uint16)
 
 
+@dataclass
+class SimErrors:
+    """How far the simulated hardware is from nominal. SimTransport() is
+    ideal; the app's "Simulator" entry uses typical(), so that calibrating
+    it makes a visible difference."""
+    ina_gain: tuple = (1.0, 1.0, 1.0)        # what each channel reads ÷ the truth
+    ina_offset_A: tuple = (0.0, 0.0, 0.0)    # added to each channel's reading
+    acs_zero_V: float = 2.5
+    acs_sens_V_per_A: float = 0.4
+    vbus_gain: float = 1.0
+
+    @classmethod
+    def typical(cls) -> SimErrors:
+        # Within the parts' specs: INA3221 gain ±0.25 %, offset ±40 µV (plus
+        # shunt tolerance 1 %); ACS724 zero ±10 mV, sensitivity ±1 %.
+        return cls((1.0034, 1.0070, 0.9955), (380e-6, -42e-6, 3.8e-6), 2.4973, 0.4028, 0.997)
+
+
+CAL_DEFAULT = {
+    "date": 0, "note": "",
+    "ina": [{"ch": c, "gain": 1.0, "offset_A": 0.0} for c in (1, 2, 3)],
+    "acs": {"zero_V": 2.5, "sens_V_per_A": 0.4}, "vbus_gain": 1.0,
+}
+
+
 class SimInaModel:
     """Same model as SimInaModel / sim_ina() in firmware/lib/ezpp_core/simwave."""
 
@@ -124,6 +157,9 @@ class SimInaModel:
     bypass_ohm = 0.06
     upstream_ohm = 0.05
     supply_V = 4.0
+    gain = np.array([1.0, 1.0, 1.0])       # SimErrors
+    offset_A = np.array([0.0, 0.0, 0.0])
+    vbus_gain = 1.0
 
     def read(self, amps: np.ndarray, rng_idx: int, rand: np.random.Generator):
         """Shunt and bus counts, shape (n, 3), for currents `amps` in range rng_idx."""
@@ -134,18 +170,23 @@ class SimInaModel:
         v_in = np.where((clamp > 0) & (v_in > clamp), clamp, v_in)
         v_byp = a * (r * self.bypass_ohm / (r + self.bypass_ohm))
         v = np.where(IN_CIRCUIT[:, rng_idx][None, :], v_in, v_byp)
+        read = v * self.gain[None, :] + self.offset_A[None, :] * r   # what the ADC sees
         noise = 0.5 * (rand.uniform(-1, 1, v.shape) + rand.uniform(-1, 1, v.shape))
-        shunt = np.clip(np.round(v / 40e-6 + noise), -4096, 4095).astype(np.int16)
+        shunt = np.clip(np.round(read / 40e-6 + noise), -4096, 4095).astype(np.int16)
         node = self.supply_V - a * self.upstream_ohm - np.cumsum(v, axis=1)
-        bus = np.clip(np.round(node / 8e-3), 0, 4095).astype(np.int16)
+        bus = np.clip(np.round(node * self.vbus_gain / 8e-3), 0, 4095).astype(np.int16)
         return shunt, bus
 
 
 class SimTransport:
     """In-memory stand-in for the two USB serial ports of a real device."""
 
+    # The simulated EEPROM outlives a connection, like the real one.
+    eeprom: dict[str, dict] = {}
+
     def __init__(self, *, drop_every: int = 0, corrupt_every: int = 0,
-                 noise_A: float = 0.007, buffer_limit: int = 8 << 20, seed: int = 1) -> None:
+                 noise_A: float = 0.007, buffer_limit: int = 8 << 20, seed: int = 1,
+                 errors: SimErrors | None = None, serial: str = "SIM0001") -> None:
         self.name = "Simulator"
         self._boot = time.monotonic_ns()
         self._replies: collections.deque[str] = collections.deque()
@@ -171,7 +212,16 @@ class SimTransport:
         self.ina_avg = 1
         self.ina_bus = True
         self.ina_present = True
+        self.errors = errors or SimErrors()
         self.ina_model = SimInaModel()
+        self.ina_model.gain = np.array(self.errors.ina_gain, dtype=np.float64)
+        self.ina_model.offset_A = np.array(self.errors.ina_offset_A, dtype=np.float64)
+        self.ina_model.vbus_gain = self.errors.vbus_gain
+        self.serial = serial
+        self.sim_wave = True
+        stored = SimTransport.eeprom.get(serial)
+        self.cal = json.loads(json.dumps(stored or CAL_DEFAULT))
+        self.cal_source = "eeprom" if stored else "default"
         self._ina_cycles = 0
         self._ina_pending: list[list] = []
         self._ina_last_flush = 0.0
@@ -286,7 +336,7 @@ class SimTransport:
         mA = lambda pair: [round(x * 1e3, 3) for x in pair]  # noqa: E731
         return {
             "proto": PROTO_VERSION, "fw": f"sim-{__version__}", "board": "simulator",
-            "serial": "SIM0001", "ranges": list(RANGE_NAMES), "sensors": sensors,
+            "serial": self.serial, "ranges": list(RANGE_NAMES), "sensors": sensors,
             "autorange": {"up_mA": mA(c.up_A), "down_mA": mA(c.down_A),
                           "fast_up_mA": mA(c.fast_up_A), "hold_ms": c.hold_ns / 1e6},
             "dut_power": {"limit_mA": self.dut_limit_mA},
@@ -306,7 +356,7 @@ class SimTransport:
         if not self.streaming:
             self._service_dut_timer(self.now_ns())
         if k == "*IDN?":
-            return f"OK EZPP,simulator,SIM0001,sim-{__version__}"
+            return f"OK EZPP,simulator,{self.serial},sim-{__version__}"
         if k == "SYS:VER?":
             return f"OK {PROTO_VERSION},sim-{__version__}"
         if k == "SYS:DESC?":
@@ -370,12 +420,16 @@ class SimTransport:
         if k == "SIM:LOAD":
             if not args:
                 return "ERR 100 missing argument"
-            if not args[0].isdigit() or int(args[0]) > 3000:
+            try:
+                ma = float(args[0])
+            except ValueError:
+                ma = -1.0
+            if not 0 <= ma <= 3000:
                 return "ERR 102 load must be 0..3000 mA"
-            self.set_load(int(args[0]) * 1e-3, self.now_ns())
+            self.set_load(ma * 1e-3, self.now_ns())
             return "OK"
         if k == "SIM:LOAD?":
-            return f"OK {round(self.sim_load_A * 1e3)}"
+            return f"OK {self.sim_load_A * 1e3:g}"
         if k == "INA?":
             return f"OK {int(self.ina_present)},0,0"
         if k == "INA:READ?":
@@ -488,7 +542,16 @@ class SimTransport:
             return f"OK {self.uart_baud}"
         if k == "UART:LAST?":
             return f"OK {self.uart_last}" if self.uart_last else "OK"
-        if k == "CAL:ZERO":
+        if k == "SIM:WAVE":
+            if not args or args[0].upper() not in ("ON", "OFF", "1", "0"):
+                return "ERR 102 expected ON or OFF"
+            self.sim_wave = args[0].upper() in ("ON", "1")
+            return "OK"
+        if k == "SIM:WAVE?":
+            return f"OK {int(self.sim_wave)}"
+        if k.startswith("CAL:"):
+            return self._cal_command(k, args, line)
+        if k.startswith("TRIG"):
             return "ERR 105 not implemented yet"
         return "ERR 101 unknown command"
 
@@ -550,6 +613,64 @@ class SimTransport:
             t, self._dut_on_at_ns = self._dut_on_at_ns, None
             self._set_dut(True, t)
 
+    # -------------------------------------------------------- calibration
+    def _cal_command(self, k: str, args: list[str], line: str) -> str:
+        def num(s: str) -> float | None:
+            try:
+                v = float(s)
+            except ValueError:
+                return None
+            return v if np.isfinite(v) else None
+
+        c = self.cal
+        if k == "CAL:GET?":
+            out = {"version": 1, "source": self.cal_source,
+                   "eeprom": "ok" if self.serial in SimTransport.eeprom else "blank", **c}
+            return "OK " + json.dumps(out, separators=(",", ":"))
+        if k == "CAL:SAVE":
+            if self.streaming:
+                return "ERR 103 stop the stream first"
+            SimTransport.eeprom[self.serial] = json.loads(json.dumps(c))
+            self.cal_source = "eeprom"
+            return "OK"
+        if k == "CAL:DEFAULTS":
+            self.cal = json.loads(json.dumps(CAL_DEFAULT))
+        elif k == "CAL:INA":
+            if len(args) < 3:
+                return "ERR 100 missing argument"
+            g, o = num(args[1]), num(args[2])
+            if args[0] not in ("1", "2", "3"):
+                return "ERR 102 channel must be 1..3"
+            if g is None or not 0.8 <= g <= 1.25:
+                return "ERR 102 gain must be 0.8..1.25"
+            if o is None or abs(o) > 0.05:
+                return "ERR 102 offset must be within +-0.05 A"
+            c["ina"][int(args[0]) - 1].update(gain=g, offset_A=o)
+        elif k == "CAL:ACS":
+            if len(args) < 2:
+                return "ERR 100 missing argument"
+            z, s = num(args[0]), num(args[1])
+            if z is None or s is None or not (2.3 <= z <= 2.7 and 0.3 <= s <= 0.5):
+                return "ERR 102 zero must be 2.3..2.7 V, sensitivity 0.3..0.5 V/A"
+            c["acs"] = {"zero_V": z, "sens_V_per_A": s}
+        elif k == "CAL:VBUS":
+            g = num(args[0]) if args else None
+            if g is None or not 0.9 <= g <= 1.1:
+                return "ERR 102 gain must be 0.9..1.1"
+            c["vbus_gain"] = g
+        elif k == "CAL:DATE":
+            if not args or not args[0].isdigit():
+                return "ERR 102 expected seconds since 1970"
+            c["date"] = int(args[0])
+        elif k == "CAL:NOTE":
+            text = line.split(None, 1)[1] if len(line.split(None, 1)) > 1 else ""
+            c["note"] = "".join(ch for ch in text if 0x20 <= ord(ch) < 0x7F
+                                and ch not in '"\\')[:31]
+        else:
+            return "ERR 101 unknown command"
+        self.cal_source = "unsaved"
+        return "OK"
+
     # -------------------------------------------------- milestone 5 inputs
     def _set_markers(self, mask: int, t_ns: int) -> None:
         for i in range(4):
@@ -582,7 +703,7 @@ class SimTransport:
         """Play the next step of the node's script (like simact::service)."""
         t = self._act_ns()
         _, kind, arg, level = SIM_ACTIVITY[self._act_idx]
-        powered = self.dut_on   # a switched-off node does nothing
+        powered = self.dut_on and self.sim_wave   # a switched-off node does nothing
         if kind == MARKER:
             self._marker_edge(arg, level if powered else 0, t)
         elif powered:
@@ -613,7 +734,8 @@ class SimTransport:
         t = np.asarray(t_ns, dtype=np.int64)
         on = np.asarray(self._dut_hist_on)[np.searchsorted(self._dut_hist_t, t, side="right") - 1]
         load = np.asarray(self._load_hist_A)[np.searchsorted(self._load_hist_t, t, side="right") - 1]
-        return np.where(on, sim_current_A(self._cycle_pos(t)) + load, 0.0)
+        wave = sim_current_A(self._cycle_pos(t)) if self.sim_wave else 0.0
+        return np.where(on, wave + load, 0.0)
 
     # ---------------------------------------------------------------- stream
     def _advance_to(self, now_ns: int) -> None:
@@ -692,7 +814,8 @@ class SimTransport:
                 self._switch(fast_target(self.ranger.cfg, self.range, avg[k]), int(t[k]), auto=True)
                 j0 = k + 1
         self._ltc(t, amps - noise)
-        volts = (2.5 + 0.4 * amps) * (2 / 3)
+        e = self.errors
+        volts = (e.acs_zero_V + e.acs_sens_V_per_A * amps) * (2 / 3)
         raw = np.clip(volts * 4095 / 3.3 + 0.5, 0, 4095).astype(np.uint16)
         self._emit(PacketType.ACS_BLOCK,
                    encode_acs_block(int(t[0]), 1_000_000_000 // self.rate, raw, SUPPLY_RAW_5V))

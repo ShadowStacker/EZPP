@@ -1,10 +1,11 @@
-"""Main window — milestones 1–5: connect, stream, view both current paths,
-ranges, DUT power, the DUT's serial log with UART rules, marker inputs and the
-LTC4150 charge cross-check."""
+"""Main window — milestones 1–6: connect, stream, view both current paths,
+ranges, DUT power, the DUT's serial log with UART rules, marker inputs, the
+LTC4150 charge cross-check, and the calibration wizard."""
 
 from __future__ import annotations
 
 import json
+import time
 
 import numpy as np
 from PySide6.QtCore import QSettings, Qt, QTimer
@@ -15,12 +16,13 @@ from PySide6.QtWidgets import (
 
 from ezpp import __version__
 from ezpp.device.session import CommandError, DeviceSession
-from ezpp.device.simulator import SimTransport
+from ezpp.device.simulator import SimErrors, SimTransport
 from ezpp.device.transport import DeviceInfo, SerialTransport, find_devices
 from ezpp.core.uartlog import RuleSet
 from ezpp.protocol import RANGE_NAMES
 
 from . import theme
+from .cal_wizard import CalibrationWizard
 from .lane import EventLanes, RangeLane
 from .logpane import BottomTabs
 from .plot import CurrentPlot
@@ -185,6 +187,9 @@ class MainWindow(QMainWindow):
         self.zero_btn.setToolTip(
             "Remove the ACS724's offset: lines it up with the INA3221 if present,\n"
             "otherwise treats the last second as 0 A (DUT off).")
+        self.cal_btn = QPushButton("Calibrate…")
+        self.cal_btn.setToolTip("Calibration wizard: zero offsets and gains against a multimeter,\n"
+                                "saved in the device's EEPROM")
         self.range_box = QComboBox()
         self.range_box.setMinimumWidth(150)
         self.range_box.addItem("Range AUTO", "AUTO")
@@ -210,7 +215,7 @@ class MainWindow(QMainWindow):
         for w in (self.device_box, self.refresh_btn, self.connect_btn):
             tb.addWidget(w)
         tb.addSeparator()
-        for w in (self.stream_btn, self.rate_box, self.devsim_chk, self.zero_btn):
+        for w in (self.stream_btn, self.rate_box, self.devsim_chk, self.zero_btn, self.cal_btn):
             tb.addWidget(w)
         tb.addSeparator()
         tb.addWidget(self.range_box)
@@ -225,6 +230,7 @@ class MainWindow(QMainWindow):
         self.rate_box.currentIndexChanged.connect(self._rate_changed)
         self.devsim_chk.toggled.connect(self._devsim_changed)
         self.zero_btn.clicked.connect(self._zero)
+        self.cal_btn.clicked.connect(self.open_calibration)
         self.range_box.currentIndexChanged.connect(self._range_changed)
         self.dut_btn.clicked.connect(self._toggle_dut)
         self.cycle_btn.clicked.connect(self._power_cycle)
@@ -301,7 +307,9 @@ class MainWindow(QMainWindow):
         self.st_errs = QLabel("")
         self.st_dev = QLabel("")
         self.st_ina = QLabel("")
-        for w in (self.st_conn, self.st_rate, self.st_pkts, self.st_errs, self.st_ina, self.st_dev):
+        self.st_cal = QLabel("")
+        for w in (self.st_conn, self.st_cal, self.st_rate, self.st_pkts, self.st_errs, self.st_ina,
+                  self.st_dev):
             sb.addWidget(w)
         self._sync_controls()
 
@@ -320,7 +328,8 @@ class MainWindow(QMainWindow):
 
     def connect_device(self, info: DeviceInfo) -> bool:
         try:
-            transport = SimTransport() if info.kind == "sim" else SerialTransport(info.cmd_port, info.data_port)
+            transport = (SimTransport(errors=SimErrors.typical()) if info.kind == "sim"
+                         else SerialTransport(info.cmd_port, info.data_port))
             session = DeviceSession(transport)
             session.connect()
         except Exception as e:
@@ -473,6 +482,33 @@ class MainWindow(QMainWindow):
         self.settings.setValue("markers/names", json.dumps(dlg.marker_names()))
         self.settings.setValue("markers/mask", dlg.marker_mask())
 
+    # ------------------------------------------------------------ calibration
+    def open_calibration(self) -> CalibrationWizard | None:
+        if not self.session:
+            return None
+        dlg = CalibrationWizard(self.session, self)
+        dlg.saved.connect(self._show_cal)
+        dlg.finished.connect(lambda _: (self._show_cal(), self._sync_controls()))
+        dlg.open()
+        return dlg
+
+    def _show_cal(self) -> None:
+        s = self.session
+        if not s:
+            self.st_cal.setText("")
+            return
+        c = s.calibration
+        if c.source == "eeprom" and c.date:
+            text = f"cal {time.strftime('%Y-%m-%d', time.localtime(c.date))}"
+            color = theme.MUTED
+        elif c.source == "unsaved":
+            text, color = "cal unsaved", theme.AMBER
+        else:
+            text, color = "uncalibrated", theme.AMBER
+        self.st_cal.setText(text)
+        self.st_cal.setToolTip(f"Calibration: {s.calibration_summary()}")
+        self.st_cal.setStyleSheet(f"color: {color};")
+
     # ------------------------------------------------------- time navigation
     def jump_to(self, t: float) -> None:
         """Show time t (seconds since stream start) in the middle of the plot."""
@@ -546,6 +582,8 @@ class MainWindow(QMainWindow):
         is_sim_device = bool(s and s.descriptor.get("board") == "simulator")
         self.devsim_chk.setEnabled(connected and not streaming and not is_sim_device)
         self.zero_btn.setEnabled(streaming)
+        self.cal_btn.setEnabled(connected)
+        self._show_cal()
         self.range_box.setEnabled(bool(s and s.range))
         has_dut = bool(s and s.dut_on is not None)
         self.dut_btn.setEnabled(has_dut)

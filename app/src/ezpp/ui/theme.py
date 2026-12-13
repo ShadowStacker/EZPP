@@ -52,6 +52,15 @@ QTableView, QTableWidget {{
 QHeaderView::section {{ background: {PANEL}; color: {MUTED}; border: none; border-bottom: 1px solid {BORDER}; padding: 4px 6px; font-size: 11px; }}
 QSplitter::handle {{ background: transparent; height: 6px; }}
 QDialog {{ background: {BG}; }}
+QLabel#wizTitle {{ font-size: 20px; font-weight: 600; background: transparent; }}
+QLabel#wizBody {{ color: #c3cad4; background: transparent; }}
+QLabel#wiring {{ font-family: 'JetBrains Mono', Consolas, monospace; font-size: 12px; color: {BLUE};
+    background: {PANEL}; border: 1px solid {BORDER}; border-radius: 8px; padding: 8px 10px; }}
+QListWidget#steps {{ background: {PANEL}; border: 1px solid {BORDER}; border-radius: 10px; padding: 6px; }}
+QListWidget#steps::item {{ padding: 8px; border-radius: 6px; color: {MUTED}; }}
+QListWidget#steps::item:selected {{ background: #1d222a; color: {TEXT}; border: 1px solid {AMBER}; }}
+QProgressBar {{ background: {PANEL}; border: none; border-radius: 3px; }}
+QProgressBar::chunk {{ background: {AMBER}; border-radius: 3px; }}
 QPlainTextEdit {{
     background: {PANEL}; border: 1px solid {BORDER}; border-radius: 10px;
     font-family: 'JetBrains Mono', Consolas, monospace; font-size: 12px; color: #c3cad4;

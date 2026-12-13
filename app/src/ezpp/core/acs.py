@@ -16,8 +16,8 @@ class AcsConversion:
     zero_V: float = 2.5
     ratiometric: bool = True
     supply_divider: float = 0.5
-    # Software zero offset in amps, set by the "Zero" button (proper
-    # calibration arrives with milestone 6).
+    # Software zero offset in amps, set by the "Zero" button, on top of the
+    # calibration (zero_V, sens_V_per_A come from ezpp.core.calibration).
     offset_A: float = 0.0
 
     @classmethod

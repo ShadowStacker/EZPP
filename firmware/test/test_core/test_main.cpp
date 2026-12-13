@@ -4,6 +4,7 @@
 #include <unity.h>
 
 #include "autorange.h"
+#include "calibration.h"
 #include "cmdline.h"
 #include "ina3221.h"
 #include "ltc4150.h"
@@ -385,6 +386,66 @@ static void test_sim_activity() {
       line);
 }
 
+static void test_calibration_round_trip() {
+  CalData c;
+  c.date_unix = 1765584000;
+  c.ina_gain[2] = 0.99547f;
+  c.ina_offset_A[2] = 3.8e-6f;
+  c.acs_sens_V_per_A = 0.4028f;
+  c.acs_zero_V = 2.4973f;
+  c.vbus_gain = 1.003f;
+  cal_set_note(&c, "Fluke 87V \"x\"\n");
+  TEST_ASSERT_EQUAL_STRING("Fluke 87V x", c.note);
+  uint8_t buf[kCalBytes];
+  TEST_ASSERT_EQUAL(82, kCalBytes);
+  TEST_ASSERT_EQUAL(kCalBytes, cal_encode(c, buf, sizeof buf));
+  TEST_ASSERT_EQUAL_HEX8_ARRAY("EZCL", buf, 4);  // magic, little-endian
+  CalData d;
+  TEST_ASSERT_EQUAL(kCalOk, cal_decode(buf, sizeof buf, &d));
+  TEST_ASSERT_EQUAL_UINT32(1765584000u, d.date_unix);
+  TEST_ASSERT_EQUAL_FLOAT(0.99547f, d.ina_gain[2]);
+  TEST_ASSERT_EQUAL_FLOAT(3.8e-6f, d.ina_offset_A[2]);
+  TEST_ASSERT_EQUAL_FLOAT(0.4028f, d.acs_sens_V_per_A);
+  TEST_ASSERT_EQUAL_STRING("Fluke 87V x", d.note);
+  // Corruption, erased EEPROM, other versions and nonsense are refused
+  CalData keep;
+  buf[20] ^= 1;
+  TEST_ASSERT_EQUAL(kCalBadCrc, cal_decode(buf, sizeof buf, &keep));
+  TEST_ASSERT_EQUAL_FLOAT(1.0f, keep.ina_gain[0]);  // unchanged
+  uint8_t blank[kCalBytes];
+  memset(blank, 0xFF, sizeof blank);
+  TEST_ASSERT_EQUAL(kCalBlank, cal_decode(blank, sizeof blank, &keep));
+  cal_encode(c, buf, sizeof buf);
+  buf[4] = 2;  // version 2
+  TEST_ASSERT_EQUAL(kCalBadVersion, cal_decode(buf, sizeof buf, &keep));
+  c.ina_gain[0] = 1.5f;
+  cal_encode(c, buf, sizeof buf);
+  TEST_ASSERT_EQUAL(kCalImplausible, cal_decode(buf, sizeof buf, &keep));
+  TEST_ASSERT_FALSE(cal_acs_ok(2.5f, 0.2f));
+  TEST_ASSERT_FALSE(cal_offset_ok(0.1f));
+  TEST_ASSERT_TRUE(cal_valid(CalData()));
+}
+
+static void test_calibration_json_and_floats() {
+  CalData c;
+  c.ina_gain[1] = 0.99307f;
+  cal_set_note(&c, "bench");
+  char json[512];
+  cal_to_json(c, "eeprom", "ok", json, sizeof json);
+  TEST_ASSERT_NOT_NULL(strstr(json, "\"eeprom\":\"ok\""));
+  TEST_ASSERT_NOT_NULL(strstr(json, "\"source\":\"eeprom\""));
+  TEST_ASSERT_NOT_NULL(strstr(json, "{\"ch\":2,\"gain\":0.99307,\"offset_A\":0}"));
+  TEST_ASSERT_NOT_NULL(strstr(json, "\"acs\":{\"zero_V\":2.5,\"sens_V_per_A\":0.4}"));
+  TEST_ASSERT_NOT_NULL(strstr(json, "\"note\":\"bench\""));
+  float f = 0;
+  TEST_ASSERT_TRUE(parse_float("-1.5e-3", &f));
+  TEST_ASSERT_EQUAL_FLOAT(-1.5e-3f, f);
+  TEST_ASSERT_TRUE(parse_float("2", &f));
+  TEST_ASSERT_FALSE(parse_float("2x", &f));
+  TEST_ASSERT_FALSE(parse_float("nan", &f));
+  TEST_ASSERT_FALSE(parse_float("", &f));
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_crc_check_value);
@@ -410,5 +471,7 @@ int main(int, char**) {
   RUN_TEST(test_uart_line_golden_packet);
   RUN_TEST(test_ltc4150);
   RUN_TEST(test_sim_activity);
+  RUN_TEST(test_calibration_round_trip);
+  RUN_TEST(test_calibration_json_and_floats);
   return UNITY_END();
 }

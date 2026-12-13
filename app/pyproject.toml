@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ezpp"
-version = "0.4.0"
+version = "0.5.0"
 description = "EZPP — Easy Power Profiler: PC app for the Teensy-based current profiler"
 readme = "README.md"
 requires-python = ">=3.10"
