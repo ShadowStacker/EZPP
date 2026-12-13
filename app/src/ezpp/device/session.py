@@ -23,6 +23,7 @@ from ezpp.core.calibration import Calibration, Probe
 from ezpp.core.ina import InaConversion
 from ezpp.core.livebuffer import LiveBuffer
 from ezpp.core.uartlog import DEFAULT_PRESET, RuleSet, UartEntry, clean, split_level
+from ezpp.record.writer import Recorder, RecordingInfo
 from ezpp.protocol import (
     RANGE_NAMES, AcsBlock, ErrorMsg, Event, EventKind, FaultCode, Hello, InaBlock, PacketType,
     Status, StreamDecoder, UartFlag, UartLine, parse,
@@ -153,6 +154,11 @@ class DeviceSession:
         # Milestone 6: the device's calibration, and a probe for the wizard
         self.calibration = Calibration(source="none")
         self._probe: Probe | None = None
+        # Milestone 7: the recording being written, if any
+        self.recorder: Recorder | None = None
+        self.last_recording: RecordingInfo | None = None
+        self._rec_lost0 = 0
+        self._last_acs_ns = 0
         self.descriptor: dict = {}
         self.idn = ""
         self.status: Status | None = None
@@ -212,6 +218,8 @@ class DeviceSession:
                 self.stop_stream()
         except Exception:
             pass
+        if self.recorder:
+            self.stop_recording()
         self._stop.set()
         if self._reader:
             self._reader.join(timeout=2)
@@ -270,6 +278,46 @@ class DeviceSession:
     def stop_stream(self) -> None:
         self.command("STREAM STOP")
         self.streaming = False
+        if self.recorder:
+            time.sleep(0.1)       # let the last packets in
+            self.stop_recording()
+
+    # -------------------------------------------------------------- recording
+    def start_recording(self, path: str, dut_name: str = "", notes: str = "",
+                        settings: dict | None = None) -> Recorder:
+        """Record everything that arrives from now on to `path` (.h5); starts
+        the stream if needed. Stopping the stream ends the recording."""
+        if self.recorder:
+            raise RuntimeError("already recording")
+        info = {"idn": self.idn, "range_auto": self.range_auto, "range": self.range,
+                "uart_baud": self.uart_baud, "uart_on": self.uart_on,
+                "marker_mask": self.marker_mask, "marker_names": self.marker_names,
+                "rules": json.loads(self.rules.to_json()), "dut_limit_mA": self.dut_limit_mA,
+                **(settings or {})}
+        rec = Recorder(path, self.descriptor, self.calibration.to_dict(), info, dut_name, notes,
+                       acs_offset_A=self.conv.offset_A)
+        rec.start()
+        self._rec_lost0 = self.decoder.stats.lost_packets
+        self.recorder = rec
+        if not self.streaming:
+            self.start_stream()
+        self._log(f"Recording to {path}")
+        return rec
+
+    def stop_recording(self) -> RecordingInfo | None:
+        rec, self.recorder = self.recorder, None
+        if rec is None:
+            return None
+        st = self.decoder.stats
+        info = rec.stop({"packets_lost": st.lost_packets - self._rec_lost0,
+                         "ina_invalid": self.ina_invalid})
+        self.last_recording = info
+        if rec.error:
+            self._log(f"Recording stopped by an error: {rec.error}")
+        else:
+            self._log(f"Recording saved: {info.path} ({info.seconds:.1f} s, "
+                      f"{info.bytes / 1e6:.1f} MB)")
+        return info
 
     def set_rate(self, hz: int) -> None:
         self.command(f"ACS:RATE {hz}")
@@ -419,6 +467,8 @@ class DeviceSession:
             acs_mean = float(np.mean(v_acs[ok_acs & (t_acs >= t_end - seconds)]))
             target = 0.0
         self.conv.offset_A += acs_mean - target
+        if self.recorder:
+            self.recorder.set_acs_offset(self._last_acs_ns, self.conv.offset_A)
         how = "against the INA3221" if use_ina else "assuming 0 A (DUT off)"
         self._log(f"Zeroed {how}: ACS724 offset {self.conv.offset_A * 1e3:+.2f} mA")
         return self.conv.offset_A
@@ -473,11 +523,18 @@ class DeviceSession:
                 self.supply_V = self.conv.supply_volts(obj.supply_raw)
             self.acs_blocks += 1
             self.samples += len(amps)
+            self._last_acs_ns = obj.t0_ns + len(amps) * obj.dt_ns
+            rec = self.recorder
+            if rec is not None:
+                rec.add_acs(obj, amps)
         elif isinstance(obj, InaBlock):
             probe = self._probe
             if probe is not None:
                 probe.feed_ina(obj.records)
             j = self.ina.join(obj.times_ns(), obj.records)
+            rec = self.recorder
+            if rec is not None:
+                rec.add_ina(obj, j)
             if len(j):
                 t = self._seconds(j.t_ns)
                 gap = 2.5 * self.ina.cycle_s
@@ -496,13 +553,17 @@ class DeviceSession:
             self._apply_descriptor(obj.descriptor)
         elif isinstance(obj, Event):
             self._event(obj)
+            if self.recorder is not None:
+                self.recorder.add_event(obj)
         elif isinstance(obj, UartLine):
             self._uart_line(obj)
+            if self.recorder is not None:
+                self.recorder.add_uart(obj)
         elif isinstance(obj, ErrorMsg):
             self._log(f"Device error {obj.code}: {obj.message}")
             self._event_entry(None, "Device", f"Error {obj.code}: {obj.message}")
         elif ptype == PacketType.TIME_SYNC:
-            pass  # clock alignment arrives with recording (milestone 7)
+            pass
 
     def _event(self, obj: Event) -> None:
         t = float(self._seconds(obj.t_ns))

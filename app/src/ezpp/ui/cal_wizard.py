@@ -401,7 +401,7 @@ class CalibrationWizard(QDialog):
             if z is not None:
                 for ch in (3, 2, 1):
                     name = {3: "CH3 (10 Ω, LOW)", 2: "CH2 (1 Ω, MID)", 1: "CH1 (0.1 Ω, HIGH)"}[ch]
-                    rows.append([name, fmt_A(z.ina_mean(ch)), fmt_A(z.ina_std(ch)),
+                    rows.append([name, fmt_A(z.ina_mean(ch, 0)), fmt_A(z.ina_std(ch, 0)),
                                  fmt_A(new.ina_offset_A[ch - 1])])
                 rows.append(["ACS724 output (at 5 V)", f"{z.acs.mean:.4f} V",
                              f"{z.acs.std * 1e3:.1f} mV", f"zero {new.acs_zero_V:.4f} V"])
@@ -417,8 +417,8 @@ class CalibrationWizard(QDialog):
             rows = []
             for p in cal.points_for(rng):
                 ina_b, ina_a, _, _ = cal.errors(p, new)
-                rows.append([fmt_A(p.ref_A), fmt_A(cal.old.ina_amps(ch, p.m.ina_mean(ch))),
-                             fmt_A(p.m.ina_std(ch)), fmt_pct(ina_b), fmt_pct(ina_a)])
+                rows.append([fmt_A(p.ref_A), fmt_A(cal.old.ina_amps(ch, p.m.ina_mean(ch, rng))),
+                             fmt_A(p.m.ina_std(ch, rng)), fmt_pct(ina_b), fmt_pct(ina_a)])
             self._set_table(["Multimeter", f"Profiler (CH{ch})", "Noise σ", "Error before",
                              "Error after"], rows)
             pts = cal.points_for(rng)

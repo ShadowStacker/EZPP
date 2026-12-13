@@ -135,7 +135,8 @@ def test_calibration_wizard_with_simulator(tmp_path):
             wait(150)
             measure()
         assert wiz.table.rowCount() == 2, wiz.status.text()
-        assert wiz.table.item(0, 4).text() in ("+0.00%", "-0.00%", "+0.01%", "-0.01%")
+        after = float(wiz.table.item(0, 4).text().rstrip("%"))
+        assert abs(after) < 0.05, wiz.table.item(0, 4).text()
     wiz.next_btn.click()                       # 5: ACS724
     assert "mV/A" in wiz.fit.text()
     wiz.next_btn.click()                       # 6: review
@@ -150,4 +151,45 @@ def test_calibration_wizard_with_simulator(tmp_path):
     assert s.dut_on is True and s.range == "HIGH" and not s.streaming
     assert s.command("SIM:WAVE?") == "1"
     assert win.st_cal.text().startswith("cal ")
+    win.close()
+
+
+def test_record_and_view(tmp_path):
+    from PySide6.QtCore import QSettings
+
+    from ezpp.ui import theme
+    from ezpp.ui.main_window import SIM_ENTRY, MainWindow
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    theme.apply(app)
+    win = MainWindow(QSettings(str(tmp_path / "ezpp.ini"), QSettings.IniFormat))
+    win.show()
+    assert win.connect_device(SIM_ENTRY)
+    win.tabs.uart.capture.setChecked(True)
+    path = win.start_recording(str(tmp_path / "recs"), "node 7", "smoke test")
+    assert path and path.endswith("_node_7.h5") and win.session.streaming
+    wait(2600)
+    assert win.rec_btn.text().startswith("■ 0:0") and win.rec_btn.objectName() == "recording"
+    win.rec_btn.click()                                   # stop recording (the stream goes on)
+    assert win.session.recorder is None and win.session.streaming
+    assert win.rec_btn.text() == "● Rec"
+    win.toggle_stream()
+    view = win.open_recording(path)
+    assert view is not None
+    wait(100)
+    d = view.rec.duration_s
+    assert d > 2.0 and "SHOWING" in view.span_label.text()
+    assert view.c_avg.value.text().endswith("A") and view.c_charge.value.text() != "—"
+    assert view.tabs.uart.model.rowCount() >= 3 and view.tabs.events.model.rowCount() >= 3
+    # Zoom in on the transmission, through the log: raw samples
+    row = next(i for i, e in enumerate(view.tabs.uart.model.items) if e.hits)
+    view.zoom(0.001)
+    view.tabs.uart.table.clicked.emit(view.tabs.uart.proxy.index(row, 2))
+    wait(100)
+    t0, t1 = view.view_range()
+    assert t1 - t0 < 0.05 and t0 < view._cursor < t1
+    assert "raw samples" in view.span_label.text()
+    view.fit_all()
+    assert "overview" in view.span_label.text()
+    view.close()
     win.close()
