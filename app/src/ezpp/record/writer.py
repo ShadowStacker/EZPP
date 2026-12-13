@@ -161,6 +161,10 @@ class Recorder:
         self._thread.join(timeout=30)
         return self.info
 
+    def backlog(self) -> int:
+        """Items waiting for the writer (an offline producer can pace itself)."""
+        return self._q.qsize()
+
     @property
     def running(self) -> bool:
         return self._thread.is_alive()

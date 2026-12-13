@@ -33,6 +33,11 @@ QCheckBox, QWidget#spacer {{ background: transparent; }}
 QCheckBox::indicator {{ width: 16px; height: 16px; border: 1px solid #3a4250; border-radius: 4px; background: {BG}; }}
 QCheckBox::indicator:checked {{ background: {AMBER}; border-color: {AMBER}; }}
 QCheckBox:disabled {{ color: #5b6472; }}
+QFrame#card QLabel, QFrame#card QRadioButton, QFrame#card QCheckBox {{ background: transparent; }}
+QRadioButton {{ background: transparent; spacing: 8px; }}
+QRadioButton::indicator {{ width: 14px; height: 14px; border: 1px solid #3a4250; border-radius: 8px; background: {BG}; }}
+QRadioButton::indicator:checked {{ background: {AMBER}; border-color: {AMBER}; }}
+QRadioButton:disabled {{ color: #5b6472; }}
 QFrame#card {{ background: {PANEL}; border: 1px solid {BORDER}; border-radius: 10px; }}
 QLabel#cardTitle {{ color: {MUTED}; font-size: 11px; font-weight: 600; letter-spacing: 1px; background: transparent; }}
 QLabel#cardSource {{ color: #5b6472; font-size: 10px; background: transparent; }}

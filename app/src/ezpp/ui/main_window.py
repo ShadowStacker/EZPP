@@ -239,6 +239,7 @@ class MainWindow(QMainWindow):
         self.open_action.setShortcut("Ctrl+O")
         self.rec_action = file_menu.addAction("&Record…")
         self.rec_action.setShortcut("Ctrl+R")
+        self.compare_action = file_menu.addAction("&Compare recordings…")
         file_menu.addSeparator()
         file_menu.addAction("&Quit", self.close).setShortcut("Ctrl+Q")
         dev_menu = mb.addMenu("&Device")
@@ -260,6 +261,7 @@ class MainWindow(QMainWindow):
         self.rec_btn.clicked.connect(self.toggle_recording)
         self.rec_action.triggered.connect(self.toggle_recording)
         self.open_action.triggered.connect(self.open_recording_dialog)
+        self.compare_action.triggered.connect(lambda: self.open_compare())
         self.rules_action.triggered.connect(self.edit_rules)
         self.states_action.triggered.connect(self.edit_states)
         self.range_box.currentIndexChanged.connect(self._range_changed)
@@ -584,6 +586,14 @@ class MainWindow(QMainWindow):
         except (NotARecording, OSError, KeyError) as e:
             QMessageBox.critical(self, "Could not open the recording", str(e))
             return None
+        self._viewers = [v for v in getattr(self, "_viewers", []) if v.isVisible()] + [w]
+        w.show()
+        return w
+
+    def open_compare(self, files: list[str] | None = None):
+        from .compare_window import CompareWindow
+        rules = self.session.rules if self.session else None
+        w = CompareWindow(self.recordings_dir(), rules, self.state_defs, files)
         self._viewers = [v for v in getattr(self, "_viewers", []) if v.isVisible()] + [w]
         w.show()
         return w

@@ -4,7 +4,7 @@ A low-cost current and power profiler for battery-powered devices (built for
 nRF52 and ESP32 LoRa mesh nodes), made from inexpensive modules around a
 **Teensy 4.0**, with a Windows app for control, live view and analysis.
 
-> **Status: milestones 1–8.** The firmware streams the ACS724 fast path and
+> **Status: all nine milestones done (app 0.8.0, firmware 0.6.0).** The firmware streams the ACS724 fast path and
 > the INA3221 precise path over USB, switches ranges by itself (auto-ranging)
 > or on command, controls the DUT's power with an overcurrent cut-off,
 > time-stamps what the DUT does (its serial log, four marker inputs, the
@@ -14,8 +14,9 @@ nRF52 and ESP32 LoRa mesh nodes), made from inexpensive modules around a
 > into events), cross-checks the charge three ways, has a calibration wizard,
 > records to `.h5` files that reopen with fast zoom from hours down to single
 > samples, fuses both current paths into one trace, names power states, and
-> captures around device triggers like an oscilloscope. Export, Compare and
-> the Windows build are next (see [Roadmap](#roadmap)).
+> captures around device triggers like an oscilloscope; recordings export to
+> CSV, Parquet, JSON and images, and compare side by side. There is a
+> Windows `.exe`. Not yet tested on real hardware: see [Roadmap](#roadmap).
 
 ## Repository layout
 
@@ -167,10 +168,16 @@ All commands are listed in [`docs/spec.md` §3](docs/spec.md#3-command-protocol-
 
 ## App
 
-Needs Python 3.10 or newer.
+**Windows:** download `EZPP-<version>-windows.zip` from the
+[Releases](https://github.com/ShadowStacker/EZPP/releases) page (or, between
+releases, from the `ezpp-windows` artifact of the latest CI run), unzip it
+anywhere and run `EZPP\EZPP.exe`. No Python needed. `EZPP.exe --self-test
+report.txt` checks an installation without hardware.
+
+**From source** (any OS), with Python 3.10 or newer:
 
 ```bash
-pip install -e app            # add [dev] for the test tools: pip install -e "app[dev]"
+pip install -e app            # [dev]: tests; [parquet]: Parquet export; [exe]: build the .exe
 ezpp                          # or: python -m ezpp
 ezpp --sim                    # start straight away with the built-in simulator
 ```
@@ -262,6 +269,19 @@ ezpp --sim                    # start straight away with the built-in simulator
   them improves old recordings too. The *Captures* tab lists the captures
   (click to zoom to one); *Discharge* plots the DUT voltage against the
   charge used (for run-downs).
+- **Export…** (in a recording's window): the whole recording, the visible
+  window, a *Selection A → B* (tick it, then drag the span; the cards then
+  show the selection) or each capture to its own file, as CSV (1 kHz rows
+  with min/max, every sample, per second or per power-state stretch; units,
+  delimiter and columns to choose; events as a second file), Parquet (from
+  source with `pip install -e "app[parquet]"`), a summary JSON (averages,
+  totals, states, battery life), the UART log with the current at each
+  line, a plot image (PNG or SVG), or a trimmed `.h5`.
+- **File › Compare recordings…:** pick A and B, align them on a UART rule
+  (e.g. tx-start), a marker's rising edge, the triggers or the start, and
+  see both currents averaged over their cycles, plus average and sleep
+  current, charge per cycle, cycle period, peak, battery life and each
+  state's share of the charge. *Export comparison* writes a CSV and a PNG.
 - **Zero:** removes the ACS724's offset. With an INA3221 it lines the ACS724
   up with the INA3221, so the device under test can stay on; without one,
   switch the device off first. Use it for the ACS724's drift; the wizard
@@ -281,4 +301,4 @@ Run the tests with `pytest app`.
 | 6 | Calibration in EEPROM | Calibration wizard | ✅ |
 | 7 | | `.h5` recording, reopening, fast zoom | ✅ |
 | 8 | Triggers on the device | Fusion, states, capture modes | ✅ |
-| 9 | | Export, Compare, Windows `.exe` | |
+| 9 | | Export, Compare, Windows `.exe` | ✅ |

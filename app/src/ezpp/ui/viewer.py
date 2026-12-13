@@ -21,19 +21,19 @@ import time
 
 import numpy as np
 from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
-    QFrame, QHBoxLayout, QLabel, QMainWindow, QPushButton, QSplitter, QToolBar, QVBoxLayout,
-    QWidget,
+    QCheckBox, QFrame, QHBoxLayout, QLabel, QMainWindow, QPushButton, QSizePolicy, QSplitter,
+    QToolBar, QVBoxLayout, QWidget,
 )
 
 import pyqtgraph as pg
 from PySide6.QtWidgets import QAbstractItemView, QHeaderView, QTableWidget, QTableWidgetItem
 
-from ezpp.core import fusion
 from ezpp.core import states as st_core
 from ezpp.core.livebuffer import Window
 from ezpp.core.uartlog import RuleSet
-from ezpp.record.reader import Recording, _reduce
+from ezpp.record.reader import Recording
 
 from . import theme
 from .lane import EventLanes, RangeLane, StateLane
@@ -61,9 +61,6 @@ def fmt_charge(c: float) -> str:
     return f"{mah * 1e3:.2f} µAh" if abs(mah) < 1e-2 else f"{mah:.4g} mAh"
 
 
-FUSE_RAW_MAX = 1_000_000   # samples on screen up to which the fusion runs on raw data
-
-
 class RecordingWindow(QMainWindow):
     def __init__(self, path: str, rules: RuleSet | None = None, marker_names=None,
                  state_defs=None) -> None:
@@ -74,6 +71,7 @@ class RecordingWindow(QMainWindow):
         self.setWindowTitle(f"EZPP — {os.path.basename(path)}")
         self.resize(1360, 900)
         self._cursor: float | None = None
+        self._sel: pg.LinearRegionItem | None = None
         self._build()
         self._load_timeline()
         self._pending = QTimer(self)
@@ -96,15 +94,27 @@ class RecordingWindow(QMainWindow):
         self.fit_btn = QPushButton("Fit all")
         self.zoom_in_btn = QPushButton("Zoom in")
         self.zoom_out_btn = QPushButton("Zoom out")
+        self.sel_chk = QCheckBox("Selection A → B")
+        self.sel_chk.setToolTip("A span to measure and export; drag it or its edges")
+        self.export_btn = QPushButton("Export…")
+        self.export_btn.setObjectName("primary")
         self.span_label = QLabel("")
         self.span_label.setObjectName("cardTitle")
         for w in (self.fit_btn, self.zoom_in_btn, self.zoom_out_btn):
             tb.addWidget(w)
         tb.addSeparator()
         tb.addWidget(self.span_label)
+        spacer = QWidget()
+        spacer.setObjectName("spacer")
+        spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        tb.addWidget(spacer)
+        tb.addWidget(self.sel_chk)
+        tb.addWidget(self.export_btn)
         self.fit_btn.clicked.connect(self.fit_all)
         self.zoom_in_btn.clicked.connect(lambda: self.zoom(0.5))
         self.zoom_out_btn.clicked.connect(lambda: self.zoom(2.0))
+        self.sel_chk.toggled.connect(self._toggle_selection)
+        self.export_btn.clicked.connect(self.open_export)
 
         central = QWidget()
         root = QVBoxLayout(central)
@@ -291,8 +301,11 @@ class RecordingWindow(QMainWindow):
         how = "raw samples" if r._level_for("acs", t0, t1, bins) is None else "overview"
         self.span_label.setText(
             f"SHOWING {fmt_duration(span).upper()} OF {fmt_duration(r.duration_s).upper()} · {how}")
-        st = r.stats(t0, t1)
-        self.c_span.set(fmt_duration(st.seconds), f"{max(t0, 0):.3f} … {min(t1, r.duration_s):.3f} s")
+        sel = self.selection_range()
+        a, b = sel if sel else (t0, t1)
+        st = r.stats(a, b)
+        self.c_span.set(fmt_duration(st.seconds),
+                        ("selection " if sel else "") + f"{max(a, 0):.3f} … {min(b, r.duration_s):.3f} s")
         self.c_avg.set(fmt_current(st.mean_A), st.source)
         self.c_min.set(fmt_current(st.min_A), st.source)
         self.c_peak.set(fmt_current(st.peak_A), "ACS724")
@@ -305,27 +318,7 @@ class RecordingWindow(QMainWindow):
                         "INA3221" if np.isfinite(st.v_mean) else "")
 
     def _fused(self, t0: float, t1: float, bins: int, acs, ina) -> Window | None:
-        """Raw samples on screen: fuse them; otherwise move each bin's ACS724
-        envelope onto the INA3221 mean."""
-        r = self.rec
-        if acs is None or not r.ina_present:
-            return acs
-        if (t1 - t0) * self._rate() <= FUSE_RAW_MAX:      # the full fusion, sample by sample
-            t, a = r.acs_raw(t0, t1)
-            if len(t):
-                ti, ii, _ = r.ina_joined(t0 - 0.01, t1 + 0.01)
-                f = fusion.fuse(t, a, ti, ii, r.ina.window_s / 2, r.ina.cycle_s)
-                return _reduce(t, np.column_stack([f, f, f]), t0, t1, bins)
-        if ina is None:
-            return acs
-        ok = np.isfinite(ina.vmean)
-        if not ok.any():
-            return acs
-        # the INA3221 mean at every bin, interpolated over bins it has no reading in
-        im = np.interp(acs.t, ina.t[ok], ina.vmean[ok])
-        lo, hi, mean = fusion.fuse_bins(acs.vmin, acs.vmax, acs.vmean, im)
-        return Window(acs.t, lo.astype(np.float32), hi.astype(np.float32),
-                      mean.astype(np.float32), acs.t_end)
+        return self.rec.fused_window(t0, t1, bins, acs, ina)
 
     def _update_states(self, t0: float, t1: float) -> None:
         r = self.rec
@@ -358,6 +351,56 @@ class RecordingWindow(QMainWindow):
         a, b, _, _ = self._caps[row]
         pad = 0.05 * (b - a)
         self.set_view(a - pad, b + pad)
+
+    # ----------------------------------------------------- selection, export
+    def _toggle_selection(self, on: bool) -> None:
+        if on and self._sel is None:
+            t0, t1 = self.view_range()
+            fill = QColor(theme.AMBER)
+            fill.setAlpha(40)
+            self._sel = pg.LinearRegionItem(values=(t0 + 0.3 * (t1 - t0), t0 + 0.7 * (t1 - t0)),
+                                            brush=pg.mkBrush(fill), pen=pg.mkPen(theme.AMBER, width=1.5))
+            self._sel.setZValue(15)
+            self._sel.sigRegionChangeFinished.connect(lambda *_: self._redraw())
+            self.plot.addItem(self._sel, ignoreBounds=True)
+        elif not on and self._sel is not None:
+            self.plot.removeItem(self._sel)
+            self._sel = None
+        self._redraw()
+
+    def selection_range(self) -> tuple[float, float] | None:
+        if self._sel is None:
+            return None
+        a, b = self._sel.getRegion()
+        return max(float(a), 0.0), min(float(b), self.rec.duration_s)
+
+    def set_selection(self, a: float, b: float) -> None:
+        self.sel_chk.setChecked(True)
+        self._sel.setRegion((a, b))
+        self._redraw()
+
+    def open_export(self):
+        from .export_dialog import ExportDialog
+        dlg = ExportDialog(self)
+        dlg.open()
+        return dlg
+
+    def save_image(self, path: str, t0: float, t1: float) -> str:
+        """The plot over [t0, t1] as PNG (twice the screen size) or SVG."""
+        import pyqtgraph.exporters as pgx
+        old = self.view_range()
+        self.set_view(t0, t1)
+        self._redraw()
+        item = self.plot.getPlotItem()
+        if path.lower().endswith(".svg"):
+            pgx.SVGExporter(item).export(path)
+        else:
+            ex = pgx.ImageExporter(item)
+            ex.parameters()["width"] = max(800, 2 * self.plot.width())
+            ex.export(path)
+        self.set_view(*old)
+        self._redraw()
+        return path
 
     def closeEvent(self, event) -> None:
         self._live.stop()
