@@ -2,6 +2,7 @@
 
 import time
 
+import numpy as np
 import pytest
 
 from ezpp.device.session import CommandError, DeviceSession
@@ -39,8 +40,14 @@ def test_command_errors(session):
         session.command("ACS:RATE 5")
     assert e.value.code == 102
     with pytest.raises(CommandError) as e:
-        session.command("RANGE MID")
-    assert e.value.code == 105
+        session.command("RANGE AUTO")
+    assert e.value.code == 105  # milestone 4
+    with pytest.raises(CommandError) as e:
+        session.command("RANGE MIDDLE")
+    assert e.value.code == 102
+    with pytest.raises(CommandError) as e:
+        session.command("INA:CT 140")
+    assert e.value.code == 102  # too fast to read out safely
 
 
 def test_stream_delivers_expected_rate(session):
@@ -87,3 +94,43 @@ def test_protocol_version_mismatch():
     with pytest.raises(RuntimeError, match="protocol v2"):
         s.connect()
     s.transport.close()
+
+
+def test_ina_streams_and_agrees_with_acs(session):
+    assert session.ina_present and session.range == "HIGH"
+    session.start_stream()
+    assert wait_for(lambda: session.ina_cycles >= 400)
+    session.stop_stream()
+    # 458 joined cycles per second at the default conversion times
+    t, ina = session.ina_buffer.latest(10)
+    assert np.isfinite(ina).all()
+    assert np.median(np.diff(t)) == pytest.approx(2.184e-3, rel=0.01)
+    _, v = session.vdut_buffer.latest(10)
+    assert 3.6 < np.mean(v) < 4.0
+    # Over the same span, the precise and fast paths must agree.
+    t_acs, acs = session.buffer.latest(10)
+    sel = (t_acs >= t[0]) & (t_acs <= t[-1])
+    assert np.mean(acs[sel]) == pytest.approx(np.mean(ina), abs=2e-3)
+
+
+def test_range_switch_while_streaming(session):
+    session.start_stream()
+    assert wait_for(lambda: session.ina_cycles >= 50)
+    session.set_range("LOW")
+    assert session.command("RANGE?") == "LOW"
+    assert wait_for(lambda: any("Range HIGH → LOW" in e.text for e in session.log))
+    n = session.ina_cycles
+    assert wait_for(lambda: session.ina_cycles >= n + 100)
+    session.stop_stream()
+    _, v = session.ina_buffer.latest(10)
+    assert np.isnan(v).sum() >= 1   # the cycle that straddled the switch
+
+
+def test_zero_against_ina(session):
+    session.conv.offset_A = -0.020   # pretend the ACS724 reads 20 mA high
+    session.start_stream()
+    assert wait_for(lambda: session.ina_cycles >= 900)  # ~2 s
+    offset = session.zero(1.0)
+    session.stop_stream()
+    assert offset == pytest.approx(0.0, abs=1.5e-3)
+    assert any("against the INA3221" in e.text for e in session.log)

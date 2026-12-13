@@ -12,16 +12,35 @@ namespace cfg {
 constexpr uint8_t kPinAcsOut    = 14;  // A0, via 10k/20k divider (×2/3)
 constexpr uint8_t kPinAcsSupply = 15;  // A1, 5 V supply via 10k/10k divider (×1/2)
 
+// Range bypass FETs: pin high = P-FET on = shunt bypassed.
+constexpr uint8_t kPinBypassLo  = 4;   // shorts the 10 Ω shunt (CH3)
+constexpr uint8_t kPinBypassMid = 5;   // shorts the 1 Ω shunt (CH2)
+
+// INA3221 on Wire (I2C0): SDA pin 18, SCL pin 19.
+constexpr uint8_t  kInaAddress = 0x40;            // A0 to GND
+constexpr uint32_t kInaI2cHz   = 400000;
+// Shunt values fitted to the INA3221 channels. Most modules come with 0.1 Ω
+// on all three channels; CH2 and CH3 must be changed to 1 Ω and 10 Ω.
+constexpr float kInaShuntOhm[3] = {0.1f, 1.0f, 10.0f};
+constexpr uint8_t  kInaVdutChannel = 3;           // bus input closest to the DUT
+constexpr uint32_t kInaCtShuntDefaultUs = 588;
+constexpr uint32_t kInaCtBusDefaultUs   = 140;
+constexpr uint16_t kInaAvgDefault       = 1;
+// Shunt conversions shorter than this risk the readout racing the next
+// conversion (one register read takes ~110 µs at 400 kHz).
+constexpr uint32_t kInaCtShuntMinUs     = 332;
+constexpr uint16_t kInaBlockCycles      = 32;     // cycles per INA_BLOCK packet
+constexpr uint32_t kInaBlockMaxAgeMs    = 50;     // …or sooner, so the view stays live
+constexpr uint32_t kRangeSettleUs       = 100;    // after a switch, data is flagged
+
 // Reserved for later milestones (documented here so nothing else grabs them):
 //   0/1   Serial1 RX/TX   DUT UART capture            (M5)
 //   2/3   LTC4150 INT/POL                             (M5)
-//   4/5   range FETs BYP_LO / BYP_MID                 (M4)
 //   6     DUT power switch                            (M4)
-//   7     INA3221 CRITICAL alert                      (M3)
+//   7     INA3221 CRITICAL alert                      (M4, fast up-ranging)
 //   8/9   trigger out / in                            (M8)
 //   10-13 SPI, reserved for INA229 / fast ADC
 //   16/17 Wire1, reserved for INA228
-//   18/19 Wire (I2C0) INA3221                         (M3)
 //   20-23 marker inputs M0-M3                         (M5)
 
 constexpr uint32_t kAcsRateDefault = 100000;  // samples per second

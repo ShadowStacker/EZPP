@@ -65,8 +65,28 @@ class Packet:
 # ---------------------------------------------------------------- payloads
 
 _ACS_HEAD = struct.Struct("<qIHH")
+_INA_HEAD = struct.Struct("<qHH")
 _EVENT = struct.Struct("<qBBHi")
 _STATUS = struct.Struct("<qIIIHhI")
+_STATUS_V2 = struct.Struct("<I")  # ina_missed, appended in firmware 0.2.0
+
+# One INA_BLOCK record on the wire (spec §2.3).
+INA_RECORD = np.dtype([
+    ("dt", "<u4"), ("ch", "u1"), ("range", "u1"), ("flags", "u1"), ("cycle", "u1"),
+    ("shunt", "<i2"), ("bus", "<i2"),
+])
+assert INA_RECORD.itemsize == 12
+
+
+class InaFlag:
+    VALID = 0x01
+    OVERFLOW = 0x02
+    RANGE_SWITCH = 0x04
+    BUS_VALID = 0x08
+    SIMULATED = 0x10
+
+
+RANGE_NAMES = ("LOW", "MID", "HIGH")
 
 
 @dataclass(slots=True)
@@ -81,6 +101,15 @@ class AcsBlock:
     dt_ns: int
     supply_raw: int | None  # None when not measured (0xFFFF)
     samples: np.ndarray  # uint16
+
+
+@dataclass(slots=True)
+class InaBlock:
+    t0_ns: int
+    records: np.ndarray  # INA_RECORD; record time = t0_ns + dt
+
+    def times_ns(self) -> np.ndarray:
+        return self.t0_ns + self.records["dt"].astype(np.int64)
 
 
 @dataclass(slots=True)
@@ -101,6 +130,7 @@ class Status:
     buf_fill_permille: int
     temp_c: float
     acs_rate_hz: int
+    ina_missed: int = 0
 
 
 @dataclass(slots=True)
@@ -130,6 +160,17 @@ def encode_acs_block(t0_ns: int, dt_ns: int, samples: np.ndarray, supply_raw: in
     return _ACS_HEAD.pack(t0_ns, dt_ns, len(s), sup) + s.tobytes()
 
 
+def encode_ina_block(t_ns: np.ndarray, ch, rng, flags, cycle, shunt, bus) -> bytes:
+    """Encode records given as parallel arrays; t_ns are absolute device times."""
+    t = np.asarray(t_ns, dtype=np.int64)
+    t0 = int(t.min()) if len(t) else 0
+    rec = np.zeros(len(t), dtype=INA_RECORD)
+    rec["dt"] = t - t0
+    rec["ch"], rec["range"], rec["flags"], rec["cycle"] = ch, rng, flags, cycle
+    rec["shunt"], rec["bus"] = shunt, bus
+    return _INA_HEAD.pack(t0, len(rec), 0) + rec.tobytes()
+
+
 def encode_event(t_ns: int, kind: int, a: int = 0, b: int = 0, value: int = 0) -> bytes:
     return _EVENT.pack(t_ns, kind, a, b, value)
 
@@ -138,7 +179,7 @@ def encode_status(s: Status) -> bytes:
     return _STATUS.pack(
         s.t_ns, s.packets_sent, s.packets_dropped, s.overruns,
         s.buf_fill_permille, int(round(s.temp_c * 100)), s.acs_rate_hz,
-    )
+    ) + _STATUS_V2.pack(s.ina_missed)
 
 
 def parse(pkt: Packet):
@@ -149,9 +190,16 @@ def parse(pkt: Packet):
         t0, dt, n, sup = _ACS_HEAD.unpack_from(p, 0)
         samples = np.frombuffer(p, dtype="<u2", count=n, offset=_ACS_HEAD.size)
         return AcsBlock(t0, dt, None if sup == 0xFFFF else sup, samples)
+    if t == PacketType.INA_BLOCK:
+        t0, n, _ = _INA_HEAD.unpack_from(p, 0)
+        recs = np.frombuffer(p, dtype=INA_RECORD, count=n, offset=_INA_HEAD.size)
+        return InaBlock(t0, recs)
     if t == PacketType.STATUS:
         t_ns, sent, dropped, over, fill, temp, rate = _STATUS.unpack_from(p, 0)
-        return Status(t_ns, sent, dropped, over, fill, temp / 100.0, rate)
+        missed = 0
+        if len(p) >= _STATUS.size + _STATUS_V2.size:
+            (missed,) = _STATUS_V2.unpack_from(p, _STATUS.size)
+        return Status(t_ns, sent, dropped, over, fill, temp / 100.0, rate, missed)
     if t == PacketType.EVENT:
         return Event(*_EVENT.unpack_from(p, 0))
     if t == PacketType.TIME_SYNC:

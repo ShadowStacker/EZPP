@@ -1,4 +1,4 @@
-"""Live current plot: min/max envelope plus mean line, in mA."""
+"""Live current plot: ACS724 min/max envelope and mean, INA3221 joined trace."""
 
 from __future__ import annotations
 
@@ -31,8 +31,13 @@ class CurrentPlot(pg.PlotWidget):
         self._hi = pg.PlotDataItem(pen=pg.mkPen(fill, width=1))
         self._band = pg.FillBetweenItem(self._lo, self._hi, brush=pg.mkBrush(fill))
         self._mean = pg.PlotDataItem(pen=pg.mkPen(amber, width=1.6), connect="finite")
-        for item in (self._band, self._lo, self._hi, self._mean):
+        self._ina = pg.PlotDataItem(pen=pg.mkPen(theme.BLUE, width=2.0), connect="finite")
+        for item in (self._band, self._lo, self._hi, self._mean, self._ina):
             self.addItem(item)
+        legend = pi.addLegend(offset=(-10, 10), labelTextColor=theme.MUTED,
+                              brush=pg.mkBrush(theme.PANEL), pen=pg.mkPen(theme.BORDER))
+        legend.addItem(self._mean, "ACS724 · fast")
+        legend.addItem(self._ina, "INA3221 · precise")
 
     def update_window(self, w: Window | None, seconds: float) -> None:
         if w is None:
@@ -48,3 +53,9 @@ class CurrentPlot(pg.PlotWidget):
         self._hi.setData(w.t, hi_f)
         self._mean.setData(w.t, w.vmean)
         self.setXRange(w.t_end - seconds, w.t_end, padding=0)
+
+    def update_ina(self, w: Window | None) -> None:
+        if w is None:
+            self._ina.setData([], [])
+        else:
+            self._ina.setData(w.t, w.vmean)

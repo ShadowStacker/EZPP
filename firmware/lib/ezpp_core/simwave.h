@@ -18,4 +18,21 @@ uint16_t sim_acs_raw(uint64_t index, uint32_t rate_hz, uint32_t* rng);
 
 constexpr uint32_t kSimCycleMs = 4000;
 
+// Precise path: what the INA3221 reads for a given current and range.
+// A shunt that is in circuit drops I·R, limited by its Schottky clamp; a
+// bypassed shunt sees only the bypass FET's share. Bus voltages are taken at
+// each shunt's downstream side, as the INA3221 measures them.
+struct SimInaModel {
+  float shunt_ohm[3] = {0.1f, 1.0f, 10.0f};
+  float clamp_V[3] = {0.0f, 0.30f, 0.35f};  // 0 = no clamp diode
+  float bypass_ohm = 0.06f;                 // AO3401 on-resistance
+  float upstream_ohm = 0.05f;               // LTC4150 sense resistor
+  float supply_V = 4.0f;                    // DUT supply (e.g. a Li-ion cell)
+};
+
+// Fills shunt[3] (40 µV counts, clipped like the ADC) and bus[3] (8 mV
+// counts), with about ±1 count of noise.
+void sim_ina(const SimInaModel& m, float amps, uint8_t range, uint32_t* rng, int16_t shunt[3],
+             int16_t bus[3]);
+
 }  // namespace ezpp

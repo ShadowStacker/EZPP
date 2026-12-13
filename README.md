@@ -4,10 +4,11 @@ A low-cost current and power profiler for battery-powered devices (built for
 nRF52 and ESP32 LoRa mesh nodes), made from inexpensive modules around a
 **Teensy 4.0**, with a Windows app for control, live view and analysis.
 
-> **Status: milestones 1–2.** The firmware streams the ACS724 fast current
-> path over USB, and the app connects, plots it live and shows basic stats.
-> The accurate INA3221 path, auto-ranging, recording and the rest of the
-> design are next (see [Roadmap](#roadmap)).
+> **Status: milestones 1–3.** The firmware streams the ACS724 fast path and
+> the INA3221 precise path over USB, with manual range switching (LOW / MID /
+> HIGH). The app shows both traces live, joins the three shunt ranges into one
+> accurate trace, and reports current, voltage and power. Auto-ranging,
+> recording and the rest of the design are next (see [Roadmap](#roadmap)).
 
 ## Repository layout
 
@@ -17,10 +18,13 @@ nRF52 and ESP32 LoRa mesh nodes), made from inexpensive modules around a
 | [`firmware/`](firmware) | Teensy 4.0 firmware (PlatformIO) |
 | [`app/`](app) | PC app (Python, PySide6 + pyqtgraph) |
 
-## Hardware for milestones 1–2
+## Hardware
 
-You only need the Teensy 4.0 and the ACS724 module. Without the ACS724 you
-can still test everything with the **on-device test signal** (below).
+Everything is optional except the Teensy: the firmware uses whatever it finds,
+and the **on-device test signal** (below) exercises the whole chain without
+any sensor.
+
+### ACS724 (fast path)
 
 ```
 ACS724 VCC  ── Teensy VIN (5 V from USB)
@@ -32,6 +36,38 @@ Teensy VIN  ── 10 kΩ ──┬── Teensy pin 15 (A1)        (5 V supply 
                        └── 10 kΩ ── GND
 ACS724 IP+ / IP−  in series with the device you are measuring
 ```
+
+### INA3221 (precise path) and range switching
+
+```
+INA3221 VCC ── Teensy 3.3V          INA3221 SDA ── Teensy pin 18
+INA3221 GND ── Teensy GND           INA3221 SCL ── Teensy pin 19
+(address 0x40: A0 pin to GND, the default on most modules)
+
+Current path, all on the high side, in this order:
+DUT supply + ─ polyfuse ─ LTC4150 ─ CH1 0.1 Ω ─ CH2 1 Ω ─ CH3 10 Ω ─ ACS724 ─ DUT +
+```
+
+- **Shunts:** most INA3221 modules come with 0.1 Ω (`R100`) on all three
+  channels. Replace CH2 with 1 Ω and CH3 with 10 Ω. If you fit different
+  values, change `kInaShuntOhm` in [`firmware/src/config.h`](firmware/src/config.h):
+  the app reads them from the device.
+- **Bypass FETs:** across CH2's 1 Ω (with an SS14 Schottky) and across CH3's
+  10 Ω (with a BAT54). Each is an AO3401 P-FET across the shunt, gate pulled up to the
+  upstream side with 10 kΩ, pulled down by a 2N7002 whose gate goes to the
+  Teensy through 100 Ω. Teensy **pin 4 = BYP_LO** (shorts the 10 Ω),
+  **pin 5 = BYP_MID** (shorts the 1 Ω). Pin high = shunt bypassed.
+
+| Range | Pin 4 | Pin 5 | Measured on | Good for | Resolution |
+|---|---|---|---|---|---|
+| LOW | low | low | CH3, 10 Ω | up to ~6 mA (16 mA full scale) | 4 µA |
+| MID | high | low | CH2, 1 Ω | up to ~100 mA | 40 µA |
+| HIGH | high | high | CH1, 0.1 Ω | up to ~1 A (lowest voltage drop) | 400 µA |
+
+The firmware starts in **HIGH**. In a lower range, a current above the range
+saturates the fine channel; the app then automatically uses the next channel
+that still carries the current (in LOW, a 122 mA transmit pulse is measured
+on CH2). Automatic switching arrives in milestone 4.
 
 The other pins are already reserved for later milestones; see
 [`firmware/src/config.h`](firmware/src/config.h).
@@ -52,9 +88,13 @@ binary data stream. You can talk to the command port with any serial terminal
 (e.g. `pio device monitor`):
 
 ```
-*IDN?            → OK EZPP,teensy40,13024871,0.1.0
+*IDN?            → OK EZPP,teensy40,13024871,0.2.0
+INA?             → OK 1,0,0          (1 = INA3221 found)
+INA:READ?        → OK 1.240,0.880,0.000,4.976,4.968,4.960
+                   (shunt mV on CH1–CH3, then bus volts: handy for checking wiring)
+RANGE MID        → OK
 ACS:RATE 50000   → OK
-SIM ON           → OK      (on-device test signal instead of the ADC)
+SIM ON           → OK      (on-device test signal instead of the sensors)
 STREAM START     → OK
 ```
 
@@ -76,8 +116,14 @@ ezpp --sim                    # start straight away with the built-in simulator
 - **On-device test signal:** connect to the real Teensy, tick the box, press
   Start. The firmware sends the same synthetic waveform, which tests the USB
   link and the app without any sensor attached.
-- **Zero:** with the device under test switched off, press Zero to remove the
-  ACS724's offset. Full calibration arrives in milestone 6.
+- **Range:** pick LOW / MID / HIGH in the toolbar, also while streaming.
+- **Traces:** amber is the ACS724 (fast, shows every spike), blue is the
+  INA3221 (slower, ~460 readings/s, but far more accurate). The Now, Average
+  and Minimum cards use the INA3221 when it is present; Peak always uses the
+  ACS724, because only it is fast enough to catch short spikes.
+- **Zero:** removes the ACS724's offset. With an INA3221 it lines the ACS724
+  up with the INA3221, so the device under test can stay on; without one,
+  switch the device off first. Full calibration arrives in milestone 6.
 
 Run the tests with `pytest app`.
 
@@ -87,8 +133,8 @@ Run the tests with `pytest app`.
 |---|---|---|---|
 | 1 | Dual Serial, commands, status packets | Protocol decoder, simulator, connect | ✅ |
 | 2 | ACS724 sampling (timer-triggered ADC) | Live plot, stats | ✅ |
-| 3 | INA3221 driver + INA packets | Calibration conversion, range joining | |
-| 4 | Range FETs + auto-ranging | Range lane, invalid-sample marking | |
+| 3 | INA3221 driver + INA packets, manual ranges | Conversion, range joining, INA trace | ✅ |
+| 4 | Auto-ranging, DUT power switch | Range lane, invalid-sample marking | |
 | 5 | LTC4150, markers, DUT serial-log capture | Events, serial-log pane, rules | |
 | 6 | Calibration in EEPROM | Calibration wizard | |
 | 7 | | `.h5` recording, reopening, fast zoom | |

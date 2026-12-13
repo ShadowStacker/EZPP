@@ -68,6 +68,8 @@ a5 5a 01 02 08 00 01 00 00 ca 9a 3b 00 00 00 00 20 aa
    count and mark a gap in the affected streams. Never join across a gap
    silently.
 4. Unknown packet `type` with a valid CRC: ignore it (forward compatibility).
+5. A payload may be longer than the layout the receiver knows: later firmware
+   adds fields only at the end. Ignore the extra bytes.
 
 ### 2.3 Packet types
 
@@ -76,7 +78,7 @@ a5 5a 01 02 08 00 01 00 00 ca 9a 3b 00 00 00 00 20 aa
 | `0x01` | HELLO | M1 | `u16 proto_version`, `u16 reserved`, then the capability descriptor as UTF-8 JSON (§4) |
 | `0x02` | TIME_SYNC | M1 | `i64 t_ns` |
 | `0x10` | ACS_BLOCK | M2 | see below |
-| `0x11` | INA_BLOCK | M3 | see below (reserved) |
+| `0x11` | INA_BLOCK | M3 | see below |
 | `0x20` | EVENT | M1 | `i64 t_ns`, `u8 kind`, `u8 a`, `u16 b`, `i32 value` |
 | `0x30` | UART_LINE | M5 | `i64 t_ns`, then the line as bytes (no line ending) |
 | `0x40` | STATUS | M1 | see below |
@@ -96,11 +98,39 @@ Consecutive blocks are contiguous: block k+1 starts at `t0 + n·dt` of block
 k, within the jitter of the sample timer. Samples lost to a buffer overrun are
 reported as a dropped block (STATUS `overruns`), never silently.
 
-**INA_BLOCK (0x11, reserved for M3):** `i64 t0_ns`, `u16 count`, then `count`
-records of 9 bytes: `u32 dt_ns` (offset from t0), `u8 channel`, `u8 range`,
-`u8 flags` (bit0 valid, bit1 overflow, bit2 after-range-switch),
-`i16 shunt_raw`, then `i16 bus_raw` follows **only if** flags bit3 is set.
-(Exact layout to be confirmed when M3 is implemented.)
+**INA_BLOCK (0x11)** — INA3221 readings, one record per channel per
+conversion cycle (normally 32 cycles per packet, or fewer every 50 ms):
+
+| Field | Type | Notes |
+|---|---|---|
+| `t0_ns` | i64 | device time of the earliest record |
+| `count` | u16 | number of records (≤ 340) |
+| `reserved` | u16 | 0 |
+| then `count` records of 12 bytes: | | |
+| `dt_ns` | u32 | record time = `t0_ns + dt_ns`: the middle of the time span the value represents |
+| `channel` | u8 | 1, 2 or 3 |
+| `range` | u8 | range when measured: 0 LOW, 1 MID, 2 HIGH |
+| `flags` | u8 | see below |
+| `cycle` | u8 | conversion-cycle counter (wraps at 256); the three records of one cycle share it |
+| `shunt_raw` | i16 | shunt voltage, 40 µV per count (−4096 … 4095) |
+| `bus_raw` | i16 | voltage at the channel's IN− pin, 8 mV per count; 0 unless flag bit3 |
+
+| Flag bit | Meaning |
+|---|---|
+| 0 `VALID` | usable: not overflowed and no range switch during the measurement |
+| 1 `OVERFLOW` | shunt voltage at the end of the ADC range (`shunt_raw` ≥ 4095 or ≤ −4096) |
+| 2 `RANGE_SWITCH` | the range changed during (or up to 100 µs before) the conversion cycle |
+| 3 `BUS_VALID` | `bus_raw` holds a measurement |
+| 4 `SIMULATED` | produced by the on-device simulator (`SIM ON`) |
+
+The INA3221 converts continuously in the order shunt 1, bus 1, shunt 2, bus 2,
+shunt 3, bus 3 (repeated `avg` times when averaging), then raises its
+conversion-ready flag. The firmware notices the flag, reads the three shunt
+registers first and stamps each value with the middle of its conversion window.
+A cycle it notices too late to read safely is not sent; it is counted in
+STATUS `ina_missed` instead. Records of a channel whose shunt is bypassed in
+the current range are still sent (they read the bypass FET's share) and are
+ignored when the ranges are joined (§4).
 
 **EVENT kinds:**
 
@@ -125,6 +155,7 @@ records of 9 bytes: `u32 dt_ns` (offset from t0), `u8 channel`, `u8 range`,
 | `buf_fill_permille` | u16 | ring-buffer fill, 0–1000 |
 | `temp_centi_c` | i16 | MCU temperature × 100 |
 | `acs_rate_hz` | u32 | current ACS sample rate |
+| `ina_missed` | u32 | INA3221 cycles not delivered since stream start (fw ≥ 0.2.0) |
 
 ## 3. Command protocol (command port)
 
@@ -143,7 +174,7 @@ records of 9 bytes: `u32 dt_ns` (offset from t0), `u8 channel`, `u8 range`,
 | `*IDN?` | `OK EZPP,<board>,<serial>,<fw>` | M1 | |
 | `SYS:VER?` | `OK <proto>,<fw>` | M1 | |
 | `SYS:DESC?` | `OK <json>` | M1 | capability descriptor on one line |
-| `SYS:STATUS?` | `OK <sent>,<dropped>,<overruns>,<fill‰>,<temp °C>` | M1 | |
+| `SYS:STATUS?` | `OK <sent>,<dropped>,<overruns>,<fill‰>,<temp °C>,<ina_missed>` | M1 | last field since M3 |
 | `STREAM START` | `OK` | M1 | sends HELLO, EVENT STREAM=1, then data |
 | `STREAM STOP` | `OK` | M1 | sends EVENT STREAM=0 |
 | `STREAM?` | `OK 0` / `OK 1` | M1 | |
@@ -153,7 +184,18 @@ records of 9 bytes: `u32 dt_ns` (offset from t0), `u8 channel`, `u8 range`,
 | `ACS:AVG?` | `OK <n>` | M2 | |
 | `SIM ON` / `SIM OFF` | `OK` | M2 | on-device synthetic waveform instead of the ADC; for testing without sensors |
 | `SIM?` | `OK 0` / `OK 1` | M2 | |
-| `RANGE …`, `DUT:PWR …`, `INA:…`, `CAL:…`, `UART:…`, `TRIG:…` | | M3+ | reserved; currently `ERR 105` |
+| `RANGE LOW` / `MID` / `HIGH` | `OK` | M3 | allowed while streaming; sends EVENT RANGE. Starts in HIGH |
+| `RANGE AUTO` | | M4 | currently `ERR 105` |
+| `RANGE?` | `OK LOW` / `MID` / `HIGH` | M3 | |
+| `INA?` | `OK <present 0/1>,<missed>,<i2c_errors>` | M3 | |
+| `INA:READ?` | `OK <sh1>,<sh2>,<sh3>,<bus1>,<bus2>,<bus3>` | M3 | latest values: shunt in mV, bus in V; for checking the wiring |
+| `INA:CT <shunt_us> [<bus_us>]` | `OK` | M3 | 332, 588, 1100, 2116, 4156, 8244 (bus also 140, 204); not while streaming |
+| `INA:CT?` | `OK <shunt_us>,<bus_us>` | M3 | default 588,140 |
+| `INA:AVG <n>` | `OK` | M3 | 1, 4, 16, 64, 128, 256, 512, 1024; not while streaming |
+| `INA:AVG?` | `OK <n>` | M3 | |
+| `INA:BUS ON` / `OFF` | `OK` | M3 | measure bus voltages too (default ON); not while streaming |
+| `INA:BUS?` | `OK 0` / `OK 1` | M3 | |
+| `DUT:PWR …`, `CAL:…`, `UART:…`, `TRIG:…` | | M4+ | reserved; currently `ERR 105` |
 
 ## 4. Capability descriptor
 
@@ -162,13 +204,22 @@ conversions from it, so a new sensor needs no app-core changes.
 
 ```json
 {
-  "proto": 1, "fw": "0.1.0", "board": "teensy40", "serial": "13024871",
+  "proto": 1, "fw": "0.2.0", "board": "teensy40", "serial": "13024871",
+  "ranges": ["LOW", "MID", "HIGH"],
   "sensors": [
     { "id": "acs724", "kind": "fast_current", "pin": "A0",
       "adc_bits": 12, "vref_V": 3.3, "divider": 0.6667,
       "sens_V_per_A": 0.400, "zero_V": 2.5, "ratiometric": true,
       "supply_pin": "A1", "supply_divider": 0.5,
-      "rate_hz": 100000, "avg": 4 }
+      "rate_hz": 100000, "avg": 4 },
+    { "id": "ina3221", "kind": "precise_current", "present": true, "addr": 64,
+      "shunt_lsb_V": 4e-05, "bus_lsb_V": 0.008, "shunt_raw_max": 4095,
+      "ct_shunt_us": 588, "ct_bus_us": 140, "avg": 1, "bus_on": true,
+      "cycle_us": 2184, "window_us": 588, "vdut_ch": 3,
+      "channels": [
+        { "ch": 1, "shunt_ohm": 0.1,  "ranges": [0, 1, 2] },
+        { "ch": 2, "shunt_ohm": 1.0,  "ranges": [0, 1] },
+        { "ch": 3, "shunt_ohm": 10.0, "ranges": [0] } ] }
   ],
   "sim": false
 }
@@ -183,7 +234,22 @@ k        = v_supply / 5.0 if ratiometric and measured, else 1
 current  = (v_out − zero_V · k) / (sens_V_per_A · k)          # amps
 ```
 
-Later milestones add entries such as `ina3221`, `ltc4150`, `markers`, `uart`.
+**INA3221 conversion and range joining** (before calibration):
+
+```
+current_ch = shunt_raw · shunt_lsb_V / shunt_ohm                 # amps
+v_dut      = bus_raw of channel vdut_ch · bus_lsb_V                # volts, if BUS_VALID
+```
+
+Each channel lists the `ranges` in which its shunt carries the current (is not
+bypassed). For every conversion cycle the joined current is the channel with
+the **largest** `shunt_ohm` (finest resolution) that is in circuit in the
+record's range and has `VALID` set. If no channel qualifies (for example during
+a range switch) the cycle is a gap. So in LOW range a 122 mA pulse that
+overflows the 10 Ω channel is still measured, on the 1 Ω channel.
+
+`present` is false when no INA3221 answered at power-up (it is true with
+`SIM ON`). Later milestones add entries such as `ltc4150`, `markers`, `uart`.
 
 ## 5. Calibration (M6)
 
@@ -201,7 +267,7 @@ are numpy names (`int64` = 8-byte signed, `uint8` = 1-byte unsigned).
 /meta             attrs: descriptor (JSON), calibration (JSON), settings (JSON), dut_name, notes
 /acs/raw          uint16[N]          chunked (1 M samples), compressed
 /acs/segments     table: first_sample uint64, t0_ns int64, dt_ns uint32  — one row per unbroken run
-/ina/samples      table: t_ns int64, ch uint8, range uint8, flags uint8, shunt int16, bus int16
+/ina/samples      table: t_ns int64, ch uint8, range uint8, flags uint8, cycle uint8, shunt int16, bus int16
 /events           table: t_ns int64, kind uint8, a uint8, b uint16, value int32
 /uart             table: t_ns int64, text (variable-length UTF-8)
 /captures         table: start_ns int64, end_ns int64, trigger_ns int64, description

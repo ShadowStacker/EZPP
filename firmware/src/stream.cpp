@@ -5,6 +5,7 @@
 #include "acs_sampler.h"
 #include "config.h"
 #include "device.h"
+#include "ina_reader.h"
 #include "protocol.h"
 #include "timebase.h"
 
@@ -53,7 +54,7 @@ void send_hello() {
   w.begin(kHello, g_seq + 1);
   w.u16(kProtoVersion);
   w.u16(0);
-  char json[512];
+  char json[1024];
   const size_t n = device::descriptor_json(json, sizeof json);
   w.bytes(json, n);
   send(w.finish(), true);
@@ -76,7 +77,21 @@ void send_status() {
   w.u16(buffer_fill_permille());
   w.i16(static_cast<int16_t>(device::temperature_c() * 100.0f));
   w.u32(acs::actual_rate_hz());
+  w.u32(ina::missed_cycles());
   send(w.finish());
+}
+
+// INA records are few and small; if USB has no room the block is dropped
+// (and counted), so a stall never delays the next readout.
+void send_ina_block() {
+  const InaRecord* recs;
+  const size_t n = ina::take_block(&recs);
+  if (!n) return;
+  PacketWriter w = writer();
+  w.begin(kInaBlock, g_seq + 1);
+  write_ina_block(w, recs, n);
+  send(w.finish());
+  ina::release_block();
 }
 
 // One ACS_BLOCK per call, if the USB buffer can take it. Leaves the block in
@@ -111,6 +126,7 @@ bool start() {
   send_hello();
   const auto& s = device::settings();
   if (!acs::start(s.acs_rate_hz, s.acs_avg, s.sim)) return false;
+  ina::start(s.sim, acs::start_ns());
   g_active = true;
   send_event(kEvStream, 1, 0, 0);
   g_last_status_ms = millis();
@@ -120,6 +136,7 @@ bool start() {
 void stop() {
   if (!g_active) return;
   acs::stop();
+  ina::stop();
   g_active = false;
   send_event(kEvStream, 0, 0, 0);
 }
@@ -134,15 +151,24 @@ void poll() {
   }
   if (!g_active) return;
 
-  // Drain several blocks per pass so we keep up at high sample rates.
+  // Drain several blocks per pass so we keep up at high sample rates, and
+  // look after the INA3221 between them: its readout is time-critical.
+  ina::service();
+  send_ina_block();
   for (int i = 0; i < 8 && send_one_acs_block(); ++i) {
+    ina::service();
   }
+  send_ina_block();
 
   if (ms - g_last_status_ms >= cfg::kStatusPeriodMs) {
     g_last_status_ms = ms;
     send_time_sync();
     send_status();
   }
+}
+
+void event(uint8_t kind, uint8_t a, uint16_t b, int32_t value) {
+  if (g_active) send_event(kind, a, b, value);
 }
 
 uint32_t packets_sent() { return g_sent; }
