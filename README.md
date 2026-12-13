@@ -4,7 +4,7 @@ A low-cost current and power profiler for battery-powered devices (built for
 nRF52 and ESP32 LoRa mesh nodes), made from inexpensive modules around a
 **Teensy 4.0**, with a Windows app for control, live view and analysis.
 
-> **Status: all nine milestones done (app 0.8.0, firmware 0.6.0).** The firmware streams the ACS724 fast path and
+> **Status: all nine milestones done (version 1.0.0).** The firmware streams the ACS724 fast path and
 > the INA3221 precise path over USB, switches ranges by itself (auto-ranging)
 > or on command, controls the DUT's power with an overcurrent cut-off,
 > time-stamps what the DUT does (its serial log, four marker inputs, the
@@ -143,7 +143,7 @@ binary data stream. You can talk to the command port with any serial terminal
 (e.g. `pio device monitor`):
 
 ```
-*IDN?            → OK EZPP,teensy40,13024871,0.6.0
+*IDN?            → OK EZPP,teensy40,13024871,1.0.0
 INA?             → OK 1,0,0          (1 = INA3221 found)
 INA:READ?        → OK 1.240,0.880,0.000,4.976,4.968,4.960
                    (shunt mV on CH1–CH3, then bus volts: handy for checking wiring)
