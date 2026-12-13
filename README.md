@@ -144,8 +144,9 @@ for each load you connect measures in HIGH, MID and LOW and checks the current
 direction (IN+/IN− swapped), the shunt values (a 0.1 Ω left on CH2 or CH3 shows
 up as a 10× error), the bypass FETs, and that the ACS724 agrees with the
 INA3221. With two or more loads it also fits the ACS724's gain and offset.
-Suggested loads at 3.3 V: 1 kΩ (3.3 mA, all three channels compared in LOW),
-68 Ω (≈ 50 mA) and 10 Ω (≈ 330 mA, 1 W resistor).
+Suggested loads at 3.3 V: 330 Ω (≈ 10 mA: all three shunts compared in LOW),
+68 Ω (≈ 50 mA: CH2 against CH1 in MID) and 10 Ω (≈ 330 mA, a 2 W resistor:
+HIGH and the ACS724 gain).
 
 ## Roadmap
 
