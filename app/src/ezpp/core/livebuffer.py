@@ -61,6 +61,26 @@ class LiveBuffer:
             self._write(t, values.astype(np.float32, copy=False))
             self._next_t = t0 + dt * n
 
+    def append_points(self, t: np.ndarray, values: np.ndarray, max_gap: float) -> None:
+        """Append irregularly spaced samples. A step longer than max_gap
+        (seconds) counts as lost data and gets a NaN, so the plot breaks."""
+        n = len(values)
+        if n == 0:
+            return
+        t = np.asarray(t, dtype=np.float64)
+        v = np.asarray(values, dtype=np.float32)
+        with self._lock:
+            prev = self._next_t
+            steps = np.diff(t, prepend=t[0] if prev is None else prev)
+            gaps = np.flatnonzero(steps > max_gap)
+            if len(gaps):
+                self.gaps += len(gaps)
+                fill_t = t[gaps] - 0.5 * steps[gaps]
+                t = np.insert(t, gaps, fill_t)
+                v = np.insert(v, gaps, np.float32(np.nan))
+            self._write(t, v)
+            self._next_t = float(t[-1])
+
     def _write(self, t: np.ndarray, v: np.ndarray) -> None:
         n = len(t)
         if n >= self._cap:

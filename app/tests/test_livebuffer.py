@@ -29,3 +29,13 @@ def test_gap_inserts_nan():
     assert b.gaps == 1
     _, v = b.latest(10)
     assert np.isnan(v).sum() == 1
+
+
+def test_append_points_marks_gaps():
+    b = LiveBuffer(100)
+    b.append_points(np.array([0.0, 0.002, 0.004]), np.array([1.0, 2.0, 3.0]), max_gap=0.005)
+    b.append_points(np.array([0.006, 0.050, 0.052]), np.array([4.0, 5.0, 6.0]), max_gap=0.005)
+    t, v = b.latest(1.0)
+    assert b.gaps == 1
+    assert len(v) == 7 and np.isnan(v[4]) and 0.006 < t[4] < 0.050
+    assert list(v[~np.isnan(v)]) == [1, 2, 3, 4, 5, 6]

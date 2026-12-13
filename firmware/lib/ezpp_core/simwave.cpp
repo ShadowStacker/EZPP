@@ -1,5 +1,7 @@
 #include "simwave.h"
 
+#include "ina3221.h"
+
 namespace ezpp {
 
 float sim_current_A(uint32_t p) {
@@ -11,6 +13,37 @@ float sim_current_A(uint32_t p) {
   if (p < 470) return 9e-3f;
   if (p < 700) return 6.1e-3f;
   return 12e-6f;
+}
+
+namespace {
+// Uniform noise in [-1, 1), from a 32-bit LCG.
+float noise_pm1(uint32_t* rng) {
+  *rng = *rng * 1664525u + 1013904223u;
+  return static_cast<float>(*rng >> 8) / 8388608.0f - 1.0f;
+}
+int16_t round_clip(float x, float lo, float hi) {
+  x = x < lo ? lo : (x > hi ? hi : x);
+  return static_cast<int16_t>(x >= 0 ? x + 0.5f : x - 0.5f);
+}
+}  // namespace
+
+void sim_ina(const SimInaModel& m, float amps, uint8_t range, uint32_t* rng, int16_t shunt[3],
+             int16_t bus[3]) {
+  float v_node = m.supply_V - amps * m.upstream_ohm;
+  for (uint8_t i = 0; i < 3; ++i) {
+    const float r = m.shunt_ohm[i];
+    float v;
+    if (channel_in_circuit(static_cast<uint8_t>(i + 1), static_cast<Range>(range))) {
+      v = amps * r;
+      if (m.clamp_V[i] > 0 && v > m.clamp_V[i]) v = m.clamp_V[i];
+    } else {
+      v = amps * (r * m.bypass_ohm / (r + m.bypass_ohm));
+    }
+    v_node -= v;
+    shunt[i] = round_clip(v / ina3221::kShuntLsbV + 0.5f * (noise_pm1(rng) + noise_pm1(rng)),
+                          ina3221::kShuntRawMin, ina3221::kShuntRawMax);
+    bus[i] = round_clip(v_node / ina3221::kBusLsbV, 0, 4095);
+  }
 }
 
 uint16_t sim_acs_raw(uint64_t index, uint32_t rate_hz, uint32_t* rng) {

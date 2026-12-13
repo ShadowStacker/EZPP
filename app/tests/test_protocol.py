@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from ezpp.protocol import (
-    AcsBlock, Event, EventKind, Hello, PacketType, Status, StreamDecoder, crc16,
+    AcsBlock, Event, EventKind, Hello, Packet, PacketType, Status, StreamDecoder, crc16,
     encode_acs_block, encode_event, encode_hello, encode_packet, encode_status, parse,
 )
 
@@ -93,3 +93,24 @@ def test_unknown_type_is_counted_not_fatal():
 def test_oversized_payload_rejected():
     with pytest.raises(ValueError):
         encode_packet(PacketType.UART_LINE, 1, b"x" * 5000)
+
+
+def test_ina_block_roundtrip():
+    from ezpp.protocol import InaBlock, encode_ina_block
+    payload = encode_ina_block([5_000_000, 5_294_000, 6_022_000], [1, 2, 3], [0, 0, 0],
+                               [9, 9, 11], [4, 4, 4], [3, -7, 4095], [500, 499, 480])
+    obj = parse(Packet(PacketType.INA_BLOCK, 1, payload))
+    assert isinstance(obj, InaBlock)
+    assert obj.t0_ns == 5_000_000
+    assert list(obj.times_ns()) == [5_000_000, 5_294_000, 6_022_000]
+    assert list(obj.records["shunt"]) == [3, -7, 4095]
+    assert list(obj.records["ch"]) == [1, 2, 3]
+
+
+def test_status_with_and_without_ina_missed():
+    st = Status(1, 2, 3, 4, 500, 25.5, 100_000, ina_missed=9)
+    payload = encode_status(st)
+    assert len(payload) == 32
+    assert parse(Packet(PacketType.STATUS, 1, payload)) == st
+    old = parse(Packet(PacketType.STATUS, 1, payload[:28]))   # firmware 0.1.0
+    assert old.ina_missed == 0 and old.acs_rate_hz == 100_000

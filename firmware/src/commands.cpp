@@ -7,7 +7,10 @@
 #include "cmdline.h"
 #include "config.h"
 #include "device.h"
+#include "ina3221.h"
+#include "ina_reader.h"
 #include "protocol.h"
+#include "range.h"
 #include "stream.h"
 
 namespace commands {
@@ -46,7 +49,7 @@ void handle(char* line) {
   const char* k = c.keyword;
   if (!*k) return;  // empty line: no reply
   auto& s = device::settings();
-  char buf[600];
+  char buf[1100];
 
   if (keyword_is(k, "*IDN?")) {
     snprintf(buf, sizeof buf, "EZPP,%s,%s,%s", device::board(), device::serial_number(),
@@ -59,11 +62,12 @@ void handle(char* line) {
     device::descriptor_json(buf, sizeof buf);
     ok(buf);
   } else if (keyword_is(k, "SYS:STATUS?")) {
-    snprintf(buf, sizeof buf, "%lu,%lu,%lu,%u,%.1f",
+    snprintf(buf, sizeof buf, "%lu,%lu,%lu,%u,%.1f,%lu",
              static_cast<unsigned long>(stream::packets_sent()),
              static_cast<unsigned long>(stream::packets_dropped()),
              static_cast<unsigned long>(acs::overruns()), stream::buffer_fill_permille(),
-             static_cast<double>(device::temperature_c()));
+             static_cast<double>(device::temperature_c()),
+             static_cast<unsigned long>(ina::missed_cycles()));
     ok(buf);
   } else if (keyword_is(k, "STREAM")) {
     if (!need_args(c, 1)) return;
@@ -106,9 +110,60 @@ void handle(char* line) {
     ok();
   } else if (keyword_is(k, "SIM?")) {
     ok(s.sim ? "1" : "0");
-  } else if (keyword_is(k, "RANGE") || keyword_is(k, "RANGE?") || keyword_is(k, "DUT:PWR") ||
-             keyword_is(k, "INA:MODE") || keyword_is(k, "CAL:ZERO") ||
-             keyword_is(k, "UART:BAUD")) {
+  } else if (keyword_is(k, "RANGE")) {
+    ezpp::Range r;
+    if (!need_args(c, 1)) return;
+    if (keyword_is(c.args[0], "AUTO")) return err(105, "auto-ranging arrives in milestone 4");
+    if (!ezpp::parse_range(c.args[0], &r)) return err(102, "expected LOW, MID or HIGH");
+    range::set(r);
+    ok();
+  } else if (keyword_is(k, "RANGE?")) {
+    ok(ezpp::range_name(range::current()));
+  } else if (keyword_is(k, "INA?")) {
+    snprintf(buf, sizeof buf, "%d,%lu,%lu", ina::present() ? 1 : 0,
+             static_cast<unsigned long>(ina::missed_cycles()),
+             static_cast<unsigned long>(ina::i2c_errors()));
+    ok(buf);
+  } else if (keyword_is(k, "INA:READ?")) {
+    int16_t sh[3], bus[3];
+    if (!ina::read_now(sh, bus)) return err(104, "INA3221 not found or not answering");
+    snprintf(buf, sizeof buf, "%.3f,%.3f,%.3f,%.3f,%.3f,%.3f", sh[0] * 0.04, sh[1] * 0.04,
+             sh[2] * 0.04, bus[0] * 0.008, bus[1] * 0.008, bus[2] * 0.008);
+    ok(buf);
+  } else if (keyword_is(k, "INA:CT") || keyword_is(k, "INA:AVG") || keyword_is(k, "INA:BUS")) {
+    if (!need_args(c, 1)) return;
+    if (stream::active()) return err(103, "stop the stream first");
+    ina::Settings& is = ina::settings();
+    uint32_t v, v2;
+    bool on;
+    if (keyword_is(k, "INA:CT")) {
+      if (!ezpp::parse_u32(c.args[0], &v) || ezpp::ina3221::ct_code(v) < 0)
+        return err(102, "conversion time must be 140, 204, 332, 588, 1100, 2116, 4156 or 8244");
+      if (v < cfg::kInaCtShuntMinUs) return err(102, "shunt conversion time must be at least 332");
+      v2 = is.ct_bus_us;
+      if (c.argc > 1 && (!ezpp::parse_u32(c.args[1], &v2) || ezpp::ina3221::ct_code(v2) < 0))
+        return err(102, "bus conversion time must be 140, 204, 332, 588, 1100, 2116, 4156 or 8244");
+      is.ct_shunt_us = v;
+      is.ct_bus_us = v2;
+    } else if (keyword_is(k, "INA:AVG")) {
+      if (!ezpp::parse_u32(c.args[0], &v) || ezpp::ina3221::avg_code(v) < 0)
+        return err(102, "averaging must be 1, 4, 16, 64, 128, 256, 512 or 1024");
+      is.avg = static_cast<uint16_t>(v);
+    } else {
+      if (!ezpp::parse_on_off(c.args[0], &on)) return err(102, "expected ON or OFF");
+      is.bus_on = on;
+    }
+    if (ina::present() && !ina::configure()) return err(104, "INA3221 did not accept the setting");
+    ok();
+  } else if (keyword_is(k, "INA:CT?")) {
+    snprintf(buf, sizeof buf, "%lu,%lu", static_cast<unsigned long>(ina::settings().ct_shunt_us),
+             static_cast<unsigned long>(ina::settings().ct_bus_us));
+    ok(buf);
+  } else if (keyword_is(k, "INA:AVG?")) {
+    ok(ina::settings().avg);
+  } else if (keyword_is(k, "INA:BUS?")) {
+    ok(ina::settings().bus_on ? "1" : "0");
+  } else if (keyword_is(k, "DUT:PWR") || keyword_is(k, "CAL:ZERO") || keyword_is(k, "UART:BAUD")) {
     err(105, "not implemented yet");
   } else {
     err(101, "unknown command");

@@ -4,6 +4,7 @@
 #include <unity.h>
 
 #include "cmdline.h"
+#include "ina3221.h"
 #include "protocol.h"
 #include "ringbuf.h"
 #include "simwave.h"
@@ -102,6 +103,99 @@ static void test_simwave_levels() {
   TEST_ASSERT_INT_WITHIN(3, 2069, sum / 1000);
 }
 
+
+static void test_ina_config_word_and_codes() {
+  using namespace ina3221;
+  // Power-on default from the datasheet: all channels, 1.1 ms, shunt+bus continuous.
+  TEST_ASSERT_EQUAL_HEX16(0x7127, config_word(7, 0, 4, 4, kModeShuntBusContinuous));
+  TEST_ASSERT_EQUAL(3, ct_code(588));
+  TEST_ASSERT_EQUAL(-1, ct_code(500));
+  TEST_ASSERT_EQUAL(8244u, ct_us(7));
+  TEST_ASSERT_EQUAL(2, avg_code(16));
+  TEST_ASSERT_EQUAL(-1, avg_code(2));
+  TEST_ASSERT_EQUAL_HEX8(0x05, shunt_reg(3));
+  TEST_ASSERT_EQUAL_HEX8(0x04, bus_reg(2));
+}
+
+static void test_ina_raw_values() {
+  using namespace ina3221;
+  TEST_ASSERT_EQUAL_INT16(4095, to_raw(0x7FF8));
+  TEST_ASSERT_EQUAL_INT16(-4096, to_raw(0x8000));
+  TEST_ASSERT_EQUAL_INT16(-1, to_raw(0xFFF8));
+  TEST_ASSERT_EQUAL_INT16(1, to_raw(0x0008));
+  TEST_ASSERT_TRUE(overflowed(4095));
+  TEST_ASSERT_TRUE(overflowed(-4096));
+  TEST_ASSERT_FALSE(overflowed(4094));
+}
+
+static void test_ina_timing() {
+  using namespace ina3221;
+  Timing t{588, 140, 1, true};
+  TEST_ASSERT_EQUAL_UINT32(2184000, t.cycle_ns());
+  TEST_ASSERT_EQUAL_UINT32(294000, t.center_ns(1));
+  TEST_ASSERT_EQUAL_UINT32(1022000, t.center_ns(2));
+  TEST_ASSERT_EQUAL_UINT32(1750000, t.center_ns(3));
+  TEST_ASSERT_EQUAL_UINT32(588000, t.window_ns());
+  Timing a{588, 140, 4, true};
+  TEST_ASSERT_EQUAL_UINT32(8736000, a.cycle_ns());
+  TEST_ASSERT_EQUAL_UINT32(3276000 + 294000, a.center_ns(1));
+  Timing s{1100, 8244, 1, false};  // bus off: bus conversion time does not count
+  TEST_ASSERT_EQUAL_UINT32(3300000, s.cycle_ns());
+}
+
+static void test_ranges() {
+  Range r;
+  TEST_ASSERT_TRUE(parse_range("mid", &r));
+  TEST_ASSERT_EQUAL(kRangeMid, r);
+  TEST_ASSERT_FALSE(parse_range("MIDDLE", &r));
+  TEST_ASSERT_FALSE(parse_range("", &r));
+  TEST_ASSERT_EQUAL_STRING("HIGH", range_name(kRangeHigh));
+  TEST_ASSERT_FALSE(range_bypass_lo(kRangeLow));
+  TEST_ASSERT_TRUE(range_bypass_lo(kRangeMid));
+  TEST_ASSERT_FALSE(range_bypass_mid(kRangeMid));
+  TEST_ASSERT_TRUE(range_bypass_mid(kRangeHigh));
+  TEST_ASSERT_TRUE(channel_in_circuit(1, kRangeHigh));
+  TEST_ASSERT_FALSE(channel_in_circuit(2, kRangeHigh));
+  TEST_ASSERT_TRUE(channel_in_circuit(2, kRangeMid));
+  TEST_ASSERT_FALSE(channel_in_circuit(3, kRangeMid));
+  TEST_ASSERT_TRUE(channel_in_circuit(3, kRangeLow));
+}
+
+static void test_ina_block_encoding() {
+  InaRecord recs[2] = {
+      {1000, 1, kRangeHigh, kInaValid | kInaBusValid, 7, -2, 500},
+      {900, 2, kRangeHigh, kInaOverflow, 7, 4095, 0},
+  };
+  uint8_t buf[128];
+  PacketWriter w(buf, sizeof buf);
+  w.begin(kInaBlock, 3);
+  write_ina_block(w, recs, 2);
+  TEST_ASSERT_EQUAL(kInaBlockHeader + 2 * kInaRecordSize, w.payload_size());
+  TEST_ASSERT_TRUE(w.finish() > 0);
+  const uint8_t* p = buf + kHeaderSize;
+  TEST_ASSERT_EQUAL_HEX8(0x84, p[0]);  // t0 = 900 = 0x384 (earliest record)
+  TEST_ASSERT_EQUAL_HEX8(0x03, p[1]);
+  TEST_ASSERT_EQUAL(2, p[8]);           // count
+  const uint8_t rec0[12] = {100, 0, 0, 0, 1, 2, 0x09, 7, 0xFE, 0xFF, 0xF4, 0x01};
+  TEST_ASSERT_EQUAL_HEX8_ARRAY(rec0, p + 12, 12);
+  TEST_ASSERT_EQUAL(0, p[24]);          // second record dt = 0
+}
+
+static void test_sim_ina_model() {
+  SimInaModel m;
+  uint32_t rng = 1;
+  int16_t sh[3], bus[3];
+  sim_ina(m, 0.122f, kRangeHigh, &rng, sh, bus);
+  TEST_ASSERT_INT_WITHIN(1, 305, sh[0]);   // 12.2 mV on 0.1 Ω
+  TEST_ASSERT_INT_WITHIN(2, 173, sh[1]);   // 1 Ω bypassed by 60 mΩ
+  sim_ina(m, 0.122f, kRangeLow, &rng, sh, bus);
+  TEST_ASSERT_INT_WITHIN(1, 3050, sh[1]);  // 122 mV on 1 Ω
+  TEST_ASSERT_EQUAL_INT16(4095, sh[2]);    // 10 Ω clamped at 0.35 V: ADC overflow
+  TEST_ASSERT_INT_WITHIN(1, 439, bus[2]);  // 4.0 − drops ≈ 3.51 V
+  sim_ina(m, 12e-6f, kRangeLow, &rng, sh, bus);
+  TEST_ASSERT_INT_WITHIN(1, 3, sh[2]);     // 12 µA on 10 Ω = 120 µV = 3 counts
+}
+
 int main(int, char**) {
   UNITY_BEGIN();
   RUN_TEST(test_crc_check_value);
@@ -112,5 +206,11 @@ int main(int, char**) {
   RUN_TEST(test_line_too_long);
   RUN_TEST(test_parse_helpers);
   RUN_TEST(test_simwave_levels);
+  RUN_TEST(test_ina_config_word_and_codes);
+  RUN_TEST(test_ina_raw_values);
+  RUN_TEST(test_ina_timing);
+  RUN_TEST(test_ranges);
+  RUN_TEST(test_ina_block_encoding);
+  RUN_TEST(test_sim_ina_model);
   return UNITY_END();
 }
