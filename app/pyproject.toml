@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ezpp"
-version = "0.2.0"
+version = "1.0.0"
 description = "EZPP — Easy Power Profiler: PC app for the Teensy-based current profiler"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -13,10 +13,14 @@ dependencies = [
     "pyserial>=3.5",
     "PySide6>=6.5",
     "pyqtgraph>=0.13.3",
+    "h5py>=3.8",
+    "hdf5plugin>=4.1",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=7"]
+dev = ["pytest>=7", "pyarrow>=12"]
+parquet = ["pyarrow>=12"]            # Parquet export
+exe = ["pyinstaller>=6.3"]           # building the Windows .exe (packaging/build_exe.py)
 
 [project.scripts]
 ezpp = "ezpp.ui.app:main"

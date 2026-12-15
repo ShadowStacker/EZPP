@@ -69,6 +69,8 @@ _INA_HEAD = struct.Struct("<qHH")
 _EVENT = struct.Struct("<qBBHi")
 _STATUS = struct.Struct("<qIIIHhI")
 _STATUS_V2 = struct.Struct("<I")  # ina_missed, appended in firmware 0.2.0
+_STATUS_V3 = struct.Struct("<I")  # events_lost, appended in firmware 0.4.0
+_UART_HEAD = struct.Struct("<qBB")
 
 # One INA_BLOCK record on the wire (spec §2.3).
 INA_RECORD = np.dtype([
@@ -78,12 +80,21 @@ INA_RECORD = np.dtype([
 assert INA_RECORD.itemsize == 12
 
 
+class FaultCode(IntEnum):
+    OVERCURRENT = 1   # value: mA when the DUT was switched off
+
+
 class InaFlag:
     VALID = 0x01
     OVERFLOW = 0x02
     RANGE_SWITCH = 0x04
     BUS_VALID = 0x08
     SIMULATED = 0x10
+
+
+class UartFlag:
+    PARTIAL = 0x01     # no line end: cut, or the DUT went quiet mid-line
+    SIMULATED = 0x02
 
 
 RANGE_NAMES = ("LOW", "MID", "HIGH")
@@ -131,6 +142,7 @@ class Status:
     temp_c: float
     acs_rate_hz: int
     ina_missed: int = 0
+    events_lost: int = 0
 
 
 @dataclass(slots=True)
@@ -143,6 +155,7 @@ class ErrorMsg:
 class UartLine:
     t_ns: int
     text: str
+    flags: int = 0
 
 
 @dataclass(slots=True)
@@ -179,7 +192,12 @@ def encode_status(s: Status) -> bytes:
     return _STATUS.pack(
         s.t_ns, s.packets_sent, s.packets_dropped, s.overruns,
         s.buf_fill_permille, int(round(s.temp_c * 100)), s.acs_rate_hz,
-    ) + _STATUS_V2.pack(s.ina_missed)
+    ) + _STATUS_V2.pack(s.ina_missed) + _STATUS_V3.pack(s.events_lost)
+
+
+def encode_uart_line(t_ns: int, text: str | bytes, flags: int = 0) -> bytes:
+    data = text.encode("utf-8") if isinstance(text, str) else bytes(text)
+    return _UART_HEAD.pack(t_ns, flags, 0) + data
 
 
 def parse(pkt: Packet):
@@ -196,10 +214,12 @@ def parse(pkt: Packet):
         return InaBlock(t0, recs)
     if t == PacketType.STATUS:
         t_ns, sent, dropped, over, fill, temp, rate = _STATUS.unpack_from(p, 0)
-        missed = 0
+        missed = lost = 0
         if len(p) >= _STATUS.size + _STATUS_V2.size:
             (missed,) = _STATUS_V2.unpack_from(p, _STATUS.size)
-        return Status(t_ns, sent, dropped, over, fill, temp / 100.0, rate, missed)
+        if len(p) >= _STATUS.size + _STATUS_V2.size + _STATUS_V3.size:
+            (lost,) = _STATUS_V3.unpack_from(p, _STATUS.size + _STATUS_V2.size)
+        return Status(t_ns, sent, dropped, over, fill, temp / 100.0, rate, missed, lost)
     if t == PacketType.EVENT:
         return Event(*_EVENT.unpack_from(p, 0))
     if t == PacketType.TIME_SYNC:
@@ -208,8 +228,8 @@ def parse(pkt: Packet):
         ver, _ = struct.unpack_from("<HH", p, 0)
         return Hello(ver, json.loads(bytes(p[4:]).decode("utf-8")))
     if t == PacketType.UART_LINE:
-        t_ns = struct.unpack_from("<q", p, 0)[0]
-        return UartLine(t_ns, bytes(p[8:]).decode("utf-8", errors="replace"))
+        t_ns, flags, _ = _UART_HEAD.unpack_from(p, 0)
+        return UartLine(t_ns, bytes(p[_UART_HEAD.size:]).decode("utf-8", errors="replace"), flags)
     if t == PacketType.ERROR:
         code = struct.unpack_from("<H", p, 0)[0]
         return ErrorMsg(code, bytes(p[2:]).decode("utf-8", errors="replace"))

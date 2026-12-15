@@ -4,10 +4,18 @@
 
 #include "acs_sampler.h"
 #include "config.h"
+#include "dut_uart.h"
 #include "device.h"
+#include "events.h"
 #include "ina_reader.h"
+#include "ltc.h"
+#include "markers.h"
+#include "ranging.h"
 #include "protocol.h"
+#include "sim_activity.h"
 #include "timebase.h"
+#include "triggers.h"
+#include "uartlog.h"
 
 namespace stream {
 namespace {
@@ -19,6 +27,7 @@ uint32_t g_sent = 0;
 uint32_t g_dropped = 0;
 uint32_t g_last_status_ms = 0;
 uint32_t g_last_supply_ms = 0;
+uint32_t g_events_lost_base = 0;
 
 uint8_t g_buf[kHeaderSize + kMaxPayload + kCrcSize];
 
@@ -38,10 +47,10 @@ bool send(size_t len, bool must_send = false) {
 
 PacketWriter writer() { return PacketWriter(g_buf, sizeof g_buf); }
 
-void send_event(uint8_t kind, uint8_t a, uint16_t b, int32_t value) {
+void send_event(uint8_t kind, uint8_t a, uint16_t b, int32_t value, int64_t t_ns) {
   PacketWriter w = writer();
   w.begin(kEvent, g_seq + 1);
-  w.i64(timebase::now_ns());
+  w.i64(t_ns);
   w.u8(kind);
   w.u8(a);
   w.u16(b);
@@ -54,7 +63,7 @@ void send_hello() {
   w.begin(kHello, g_seq + 1);
   w.u16(kProtoVersion);
   w.u16(0);
-  char json[1024];
+  char json[2048];
   const size_t n = device::descriptor_json(json, sizeof json);
   w.bytes(json, n);
   send(w.finish(), true);
@@ -78,6 +87,7 @@ void send_status() {
   w.i16(static_cast<int16_t>(device::temperature_c() * 100.0f));
   w.u32(acs::actual_rate_hz());
   w.u32(ina::missed_cycles());
+  w.u32(events::lost() - g_events_lost_base);
   send(w.finish());
 }
 
@@ -125,10 +135,22 @@ bool start() {
   g_dropped = 0;
   send_hello();
   const auto& s = device::settings();
+  events::Event e;
+  while (events::pop(&e)) {
+  }  // older than this stream
+  g_events_lost_base = events::lost();
+  ranging::reset();
+  ltc::set_sim(s.sim);
+  ltc::reset();
+  markers::set_sim(s.sim);
+  dut_uart::set_sim(s.sim);
   if (!acs::start(s.acs_rate_hz, s.acs_avg, s.sim)) return false;
   ina::start(s.sim, acs::start_ns());
+  if (s.sim) simact::start(acs::start_ns());
+  trigger::start(acs::start_ns(), acs::actual_rate_hz());
   g_active = true;
-  send_event(kEvStream, 1, 0, 0);
+  send_event(kEvStream, 1, 0, 0, timebase::now_ns());
+  markers::reset();  // reports the level of each enabled marker input
   g_last_status_ms = millis();
   return true;
 }
@@ -137,8 +159,13 @@ void stop() {
   if (!g_active) return;
   acs::stop();
   ina::stop();
+  simact::stop();
+  trigger::stop();
+  ltc::set_sim(false);
+  markers::set_sim(false);
+  dut_uart::set_sim(false);
   g_active = false;
-  send_event(kEvStream, 0, 0, 0);
+  send_event(kEvStream, 0, 0, 0, timebase::now_ns());
 }
 
 bool active() { return g_active; }
@@ -148,6 +175,10 @@ void poll() {
   if (ms - g_last_supply_ms >= cfg::kSupplyPeriodMs) {
     g_last_supply_ms = ms;
     acs::poll_supply();
+  }
+  events::Event e;
+  while (events::pop(&e)) {
+    if (g_active) send_event(e.kind, e.a, e.b, e.value, e.t_ns);
   }
   if (!g_active) return;
 
@@ -167,8 +198,21 @@ void poll() {
   }
 }
 
-void event(uint8_t kind, uint8_t a, uint16_t b, int32_t value) {
-  if (g_active) send_event(kind, a, b, value);
+void error(uint16_t code, const char* message) {
+  if (!g_active) return;
+  PacketWriter w = writer();
+  w.begin(kError, g_seq + 1);
+  w.u16(code);
+  w.bytes(message, strlen(message));
+  send(w.finish(), true);
+}
+
+void uart_line(int64_t t_ns, uint8_t flags, const char* text, size_t len) {
+  if (!g_active) return;
+  PacketWriter w = writer();
+  w.begin(kUartLine, g_seq + 1);
+  write_uart_line(w, t_ns, flags, text, len);
+  send(w.finish());
 }
 
 uint32_t packets_sent() { return g_sent; }

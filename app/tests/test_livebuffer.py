@@ -39,3 +39,14 @@ def test_append_points_marks_gaps():
     assert b.gaps == 1
     assert len(v) == 7 and np.isnan(v[4]) and 0.006 < t[4] < 0.050
     assert list(v[~np.isnan(v)]) == [1, 2, 3, 4, 5, 6]
+
+
+def test_window_at_an_earlier_time():
+    b = LiveBuffer(10_000)
+    b.append_block(0.0, 1e-3, np.arange(5000, dtype=np.float32))   # value = ms
+    w = b.window(1.0, 100, t_end=2.0)
+    assert w.t_end == 2.0
+    assert w.t[0] >= 1.0 and w.t[-1] <= 2.0
+    assert 1000 <= w.vmin.min() and w.vmax.max() <= 2000
+    t, v = b.latest(0.5, t_end=4.0)
+    assert t[0] >= 3.5 and t[-1] <= 4.0

@@ -19,7 +19,7 @@ class InaChannel:
     ch: int
     shunt_ohm: float
     ranges: tuple[int, ...]   # ranges in which this shunt carries the current
-    # Calibration (milestone 6 fills these in): amps = raw_amps · gain − offset_A
+    # Calibration (ezpp.core.calibration): amps = raw_amps · gain − offset_A
     gain: float = 1.0
     offset_A: float = 0.0
 
@@ -53,6 +53,8 @@ class InaConversion:
     vdut_ch: int = 3
     present: bool = False
     cycle_s: float = 2.184e-3
+    vbus_gain: float = 1.0       # calibration of the DUT voltage
+    window_s: float = 588e-6     # one channel's conversion window (what one reading spans)
 
     @classmethod
     def from_descriptor(cls, sensor: dict) -> "InaConversion":
@@ -68,6 +70,7 @@ class InaConversion:
             vdut_ch=int(sensor.get("vdut_ch", 3)),
             present=bool(sensor.get("present", False)),
             cycle_s=float(sensor.get("cycle_us", 2184)) * 1e-6,
+            window_s=float(sensor.get("window_us", 588)) * 1e-6,
         )
 
     # ------------------------------------------------------------ tables
@@ -95,7 +98,7 @@ class InaConversion:
         return raw_A * gain[ch] - off[ch]
 
     def bus_volts(self, recs: np.ndarray) -> np.ndarray:
-        v = recs["bus"].astype(np.float64) * self.bus_lsb_V
+        v = recs["bus"].astype(np.float64) * (self.bus_lsb_V * self.vbus_gain)
         return np.where(recs["flags"] & InaFlag.BUS_VALID, v, np.nan)
 
     def join(self, t_ns: np.ndarray, recs: np.ndarray) -> Joined:

@@ -1,5 +1,6 @@
 // Pin map and build-time settings (see README "Pin map").
 #pragma once
+#include <stddef.h>
 #include <stdint.h>
 
 #ifndef EZPP_FW_VERSION
@@ -33,15 +34,52 @@ constexpr uint16_t kInaBlockCycles      = 32;     // cycles per INA_BLOCK packet
 constexpr uint32_t kInaBlockMaxAgeMs    = 50;     // …or sooner, so the view stays live
 constexpr uint32_t kRangeSettleUs       = 100;    // after a switch, data is flagged
 
-// Reserved for later milestones (documented here so nothing else grabs them):
-//   0/1   Serial1 RX/TX   DUT UART capture            (M5)
-//   2/3   LTC4150 INT/POL                             (M5)
-//   6     DUT power switch                            (M4)
-//   7     INA3221 CRITICAL alert                      (M4, fast up-ranging)
-//   8/9   trigger out / in                            (M8)
+// ACS724 nominal transfer in ADC counts: (2.5 V + 0.4 V/A · I) · ⅔ · 4095 / 3.3 V.
+// The zero is tracked against the INA3221 while streaming.
+constexpr float kAcsZeroCounts = 2.5f * (2.0f / 3.0f) * 4095.0f / 3.3f;   // ≈ 2068
+constexpr float kAcsCountsPerA = 0.4f * (2.0f / 3.0f) * 4095.0f / 3.3f;   // ≈ 331
+
+// DUT power switch (P-FET, last in the current path): pin high = DUT on.
+constexpr uint8_t  kPinDutPower = 6;
+constexpr uint32_t kDutLimitDefaultMa = 1000;   // overcurrent cut-off
+constexpr uint32_t kDutLimitMinMa = 50;
+constexpr uint32_t kDutLimitMaxMa = 3000;
+constexpr uint32_t kDutCycleDefaultMs = 1000;
+
+// LTC4150 coulomb counter (milestone 5). INT pulses low once per tick; POL
+// gives the direction. Both are open-drain: the Teensy's pull-ups are enough.
+constexpr uint8_t kPinLtcInt = 2;
+constexpr uint8_t kPinLtcPol = 3;
+// POL level while current flows from the LTC4150's IN side to its OUT side,
+// i.e. towards the DUT ("discharge"). LOW on the common breakout.
+constexpr uint8_t kLtcPolDischarge = 0;
+constexpr float kLtcSenseOhm = 0.05f;        // breakout's sense resistor
+constexpr uint32_t kLtcMinTickUs = 1000;     // edges closer than this are glitches
+
+// Marker inputs M0–M3 (milestone 5): DUT GPIOs, 3.3 V logic. No pull-ups or
+// pull-downs, so they draw no current from the DUT; enable only the ones
+// that are wired (MARK:EN), or a floating input fires at random.
+constexpr uint8_t kPinMarker[4] = {20, 21, 22, 23};
+constexpr uint32_t kMarkerMaxEdgesPerSec = 5000;  // above this an input is switched off
+
+// DUT serial log on Serial1 (milestone 5): DUT TX → pin 0 (RX1). Pin 1 is not
+// driven, so nothing can back-power a switched-off DUT.
+constexpr uint8_t kPinDutRx = 0;
+constexpr uint32_t kDutUartBaudDefault = 115200;
+constexpr uint32_t kDutUartBaudMin = 300;
+constexpr uint32_t kDutUartBaudMax = 3000000;
+constexpr uint32_t kDutUartIdleMs = 250;     // an unfinished line is sent after this
+constexpr size_t kDutUartRxBuffer = 8192;    // ~90 ms at 921600 baud
+
+// Triggers (milestone 8): a 100 µs pulse out on every trigger; an external
+// trigger in (3.3 V logic, pulled down).
+constexpr uint8_t kPinTrigOut = 8;
+constexpr uint8_t kPinTrigIn = 9;
+
+// Reserved (documented here so nothing else grabs them):
+//   7     INA3221 CRITICAL alert (not needed: the ACS724 trips faster)
 //   10-13 SPI, reserved for INA229 / fast ADC
 //   16/17 Wire1, reserved for INA228
-//   20-23 marker inputs M0-M3                         (M5)
 
 constexpr uint32_t kAcsRateDefault = 100000;  // samples per second
 constexpr uint32_t kAcsRateMin     = 1000;

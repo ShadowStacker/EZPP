@@ -16,8 +16,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--sim", action="store_true", help="connect to the built-in simulator and start streaming")
     ap.add_argument("--screenshot", metavar="PNG", help="save a screenshot after --seconds and exit (for testing)")
     ap.add_argument("--seconds", type=float, default=3.0, help="delay before --screenshot (default 3)")
+    ap.add_argument("--self-test", metavar="REPORT", help="check this installation without "
+                    "hardware, write a report and exit (0 = all well)")
     ap.add_argument("--version", action="version", version=f"ezpp {__version__}")
     args = ap.parse_args(argv)
+    if args.self_test:
+        from ezpp.selftest import run
+        return run(args.self_test)
 
     import pyqtgraph as pg
 
@@ -25,7 +30,11 @@ def main(argv: list[str] | None = None) -> int:
     from .main_window import SIM_ENTRY, MainWindow
 
     pg.setConfigOptions(antialias=True)
+    from .icon import app_icon
+
     app = QApplication(sys.argv[:1])
+    app.setApplicationName("EZPP")
+    app.setWindowIcon(app_icon())
     theme.apply(app)
     win = MainWindow()
     win.show()

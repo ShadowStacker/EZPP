@@ -98,8 +98,9 @@ class LiveBuffer:
         self._head = end % self._cap
         self._count = min(self._count + n, self._cap)
 
-    def latest(self, seconds: float) -> tuple[np.ndarray, np.ndarray]:
-        """Copy of the samples from the last `seconds`, oldest first."""
+    def latest(self, seconds: float, t_end: float | None = None) -> tuple[np.ndarray, np.ndarray]:
+        """Copy of the samples from the last `seconds`, oldest first; or of
+        the `seconds` before t_end, if given."""
         with self._lock:
             if self._count == 0:
                 return np.empty(0), np.empty(0, dtype=np.float32)
@@ -107,15 +108,20 @@ class LiveBuffer:
             idx = (start + np.arange(self._count)) % self._cap
             t = self._t[idx]
             v = self._v[idx]
-        t_end = np.nanmax(t) if len(t) else 0.0
-        keep = t >= t_end - seconds
+        if t_end is None:
+            t_end = np.nanmax(t) if len(t) else 0.0
+            keep = t >= t_end - seconds
+        else:
+            keep = (t >= t_end - seconds) & (t <= t_end)
         return t[keep], v[keep]
 
-    def window(self, seconds: float, bins: int) -> Window | None:
-        t, v = self.latest(seconds)
+    def window(self, seconds: float, bins: int, t_end: float | None = None) -> Window | None:
+        """Min / max / mean per bin over the last `seconds` (or the `seconds`
+        before t_end). Window.t_end is the newest sample, or t_end if given."""
+        t, v = self.latest(seconds, t_end)
         if len(t) < 2:
             return None
-        t_end = float(np.nanmax(t))
+        t_end = float(np.nanmax(t)) if t_end is None else float(t_end)
         edges_t = np.linspace(t_end - seconds, t_end, bins + 1)
         idx = np.searchsorted(t, edges_t)
         idx[-1] = len(t)
