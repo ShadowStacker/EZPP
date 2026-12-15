@@ -318,7 +318,7 @@ class BenchSession(DeviceSession):
             self.raw.append(obj)
         super()._handle(ptype, obj)
 
-    def capture(self, seconds: float) -> tuple[np.ndarray, np.ndarray]:
+    def capture_ina(self, seconds: float) -> tuple[np.ndarray, np.ndarray]:
         self.raw = []
         time.sleep(seconds)
         blocks, self.raw = self.raw, None
@@ -467,7 +467,7 @@ class Bench:
         s.set_range("HIGH")
         s.start_stream()
         time.sleep(0.5)
-        t, recs = s.capture(2.0)
+        t, recs = s.capture_ina(2.0)
         r = analyse_range(s.ina, 2, t, recs, *s.buffer.latest(4.0), s.to_seconds, self.tol)
         rep.zero = {"ina_channels": [dataclasses.asdict(c) for c in r.channels],
                     "acs_raw_mean_A": r.acs_mean_A, "ina_mean_A": r.ina_mean_A}
@@ -499,7 +499,7 @@ class Bench:
             for name in ("HIGH", "MID", "LOW"):
                 s.set_range(name)
                 time.sleep(0.3)
-                t, recs = s.capture(self.seconds)
+                t, recs = s.capture_ina(self.seconds)
                 acs_t, acs_v = s.buffer.latest(self.seconds + 2)
                 r = analyse_range(s.ina, RANGE_NAMES.index(name), t, recs, acs_t, acs_v,
                                   s.to_seconds, self.tol)
