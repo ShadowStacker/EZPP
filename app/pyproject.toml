@@ -24,6 +24,7 @@ exe = ["pyinstaller>=6.3"]           # building the Windows .exe (packaging/buil
 
 [project.scripts]
 ezpp = "ezpp.ui.app:main"
+ezpp-bench = "ezpp.bench:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

@@ -289,6 +289,27 @@ ezpp --sim                    # start straight away with the built-in simulator
 
 Run the tests with `pytest app`.
 
+### Bench test (real hardware)
+
+`ezpp-bench` walks through a check of a freshly built EZPP and writes a
+Markdown report plus a JSON file with every number. Close the app first (only
+one program can open the ports), put a steady load in the current path (a
+resistor is ideal) and run:
+
+```bash
+ezpp-bench                 # asks before each step; --sim for a dry run
+```
+
+It checks the firmware version and that the INA3221 answers, tests the USB
+link with the on-device test signal, zeroes the ACS724 with the DUT off, then
+for each load you connect measures in HIGH, MID and LOW and checks the current
+direction (IN+/IN− swapped), the shunt values (a 0.1 Ω left on CH2 or CH3 shows
+up as a 10× error), the bypass FETs, and that the ACS724 agrees with the
+INA3221. With two or more loads it also fits the ACS724's gain and offset.
+Suggested loads at 3.3 V: 330 Ω (≈ 10 mA: all three shunts compared in LOW),
+68 Ω (≈ 50 mA: CH2 against CH1 in MID) and 10 Ω (≈ 330 mA, a 2 W resistor:
+HIGH and the ACS724 gain).
+
 ## Roadmap
 
 | # | Firmware | App | Status |
